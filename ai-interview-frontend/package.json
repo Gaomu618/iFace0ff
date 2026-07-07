@@ -9,15 +9,17 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@mediapipe/tasks-vision": "^0.10.35",
     "@vavt/v3-extension": "^4.0.0",
+    "@vladmandic/face-api": "^1.7.15",
     "@wangeditor/editor": "^5.1.23",
     "@wangeditor/editor-for-vue": "^5.1.12",
     "axios": "^1.7.2",
     "dayjs": "^1.11.18",
     "diff-match-patch": "^1.0.5",
+    "dompurify": "^3.4.11",
     "echarts": "^5.5.0",
     "element-plus": "^2.7.5",
-    "face-api.js": "^0.22.2",
     "highlight.js": "^11.11.1",
     "html2canvas": "^1.4.1",
     "jspdf": "^2.5.1",
@@ -38,6 +40,7 @@
   "devDependencies": {
     "@tailwindcss/postcss": "^4.0.0-alpha.13",
     "@types/diff-match-patch": "^1.0.36",
+    "@types/dompurify": "^3.0.5",
     "@types/lodash-es": "^4.17.12",
     "@types/node": "^20.14.2",
     "@types/prismjs": "^1.26.5",

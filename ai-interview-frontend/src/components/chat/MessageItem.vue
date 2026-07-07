@@ -93,17 +93,11 @@ const getFullUrl = (url: string | null) => {
     return url;
   }
 
-  // 拼接后端地址
-  // 在开发环境，直接指向 Django 端口，确保图片能加载
-  // 在生产环境，通常基础路径为空（走 Nginx 代理）或者指向 CDN
-  let baseUrl = '';
-  
-  if (import.meta.env.DEV) {
-    baseUrl = 'http://127.0.0.1:8000';
-  } else {
-    // 生产环境尝试从 VITE_API_BASE_URL 推断，或者留空使用相对路径
-    baseUrl = import.meta.env.VITE_API_BASE_URL?.replace(/\/api\/v1\/?$/, '') || '';
-  }
+  // Sprint 3: 从环境变量推断，不再硬编码 localhost。
+  // 优先用 VITE_MEDIA_BASE_URL（部署时配置），其次从 VITE_API_BASE_URL 剥离 api/v1，最后回退到当前 origin。
+  let baseUrl = import.meta.env.VITE_MEDIA_BASE_URL
+    || import.meta.env.VITE_API_BASE_URL?.replace(/\/api\/v1\/?$/, '')
+    || window.location.origin;
 
   // 处理斜杠拼接，防止出现 //media
   if (baseUrl.endsWith('/')) baseUrl = baseUrl.slice(0, -1);

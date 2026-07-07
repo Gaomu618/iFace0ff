@@ -45,7 +45,7 @@ const toolbars: ToolbarNames[] = [
   0, // <-- 使用数字 0 作为我们自定义插槽的占位符
   '-',
   'revoke', 'next', 'save', '=',
-  'prettier', 'pageFullscreen', 'fullscreen', 'preview', 'htmlPreview', 'catalog', 'github'
+  'prettier', 'pageFullscreen', 'fullscreen', 'preview', 'htmlPreview', 'catalog'
 ];
 
 

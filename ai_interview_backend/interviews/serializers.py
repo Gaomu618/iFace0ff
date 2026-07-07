@@ -41,9 +41,18 @@ class InterviewSessionSerializer(serializers.ModelSerializer):
 class SubmitAnswerSerializer(serializers.Serializer):
     """
     用于接收用户回答的序列化器 (只用于输入)
+    Sprint 3: 限制 answer_text 最大长度（10K 中文字 ≈ 30K 字符），
+    防止前端误传 / 恶意输入撑爆后续 LLM prompt。
     """
+    MAX_ANSWER_LEN = 30_000  # ~10K 中文字
+
     question_id = serializers.IntegerField(required=True, help_text="当前回答的问题ID")
-    answer_text = serializers.CharField(required=True, allow_blank=False, help_text="用户的回答文本")
+    answer_text = serializers.CharField(
+        required=True,
+        allow_blank=False,
+        max_length=MAX_ANSWER_LEN,
+        help_text=f"用户的回答文本，最多 {MAX_ANSWER_LEN} 字符",
+    )
 
     # 新增：接收一个 JSON 格式的数据，设为非必需
     analysis_data = serializers.JSONField(required=False)

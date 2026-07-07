@@ -22,17 +22,25 @@ class Notification(models.Model):
     verb = models.CharField(max_length=50, choices=VerbChoices.choices, verbose_name="通知类型")
     timestamp = models.DateTimeField(auto_now_add=True, db_index=True)
 
-    actor_content_type = models.ForeignKey(ContentType, on_delete=models.CASCADE, related_name='notification_actors')
+    actor_content_type = models.ForeignKey(
+        ContentType, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='notification_actors',
+        help_text="Sprint 2: 改用 SET_NULL，shell 误删 ContentType 不会清空所有通知。",
+    )
     actor_object_id = models.CharField(max_length=255)
     actor = GenericForeignKey('actor_content_type', 'actor_object_id')
 
-    target_content_type = models.ForeignKey(ContentType, on_delete=models.CASCADE, null=True, blank=True,
-                                            related_name='notification_targets')
+    target_content_type = models.ForeignKey(
+        ContentType, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='notification_targets',
+    )
     target_object_id = models.CharField(max_length=255, null=True, blank=True)
     target = GenericForeignKey('target_content_type', 'target_object_id')
 
-    action_object_content_type = models.ForeignKey(ContentType, on_delete=models.CASCADE, null=True, blank=True,
-                                                   related_name='notification_action_objects')
+    action_object_content_type = models.ForeignKey(
+        ContentType, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='notification_action_objects',
+    )
     action_object_object_id = models.CharField(max_length=255, null=True, blank=True)
     action_object = GenericForeignKey('action_object_content_type', 'action_object_object_id')
 

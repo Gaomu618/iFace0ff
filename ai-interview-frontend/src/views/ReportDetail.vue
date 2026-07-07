@@ -193,6 +193,7 @@ import EmotionChart from '@/components/common/EmotionChart.vue';
 import AbilityRadarChart from '@/components/common/AbilityRadarChart.vue';
 import MarkdownRenderer from '@/components/common/MarkdownRenderer.vue';
 import { useExport } from '@/composables/useExport';
+import { sanitizeHtml } from '@/utils/sanitize';
 import { Download, UserFilled, Opportunity, ChatDotRound } from '@element-plus/icons-vue';
 import { ElMessage, ElRow, ElCol, ElDivider, ElTable, ElTableColumn, ElRate, ElTag, ElTimeline, ElTimelineItem, ElCollapse, ElCollapseItem, ElButton, ElAvatar, ElIcon, type CollapseModelValue } from 'element-plus';
 
@@ -228,23 +229,18 @@ const handleCollapseChange = (value: CollapseModelValue) => {
 };
 
 // [核心修正] 增加健壮性，处理数组和字符串两种情况
+// Sprint 1: 任何 v-html 之前先 sanitize，防止 XSS。
 const formatText = (text: string | string[] | undefined | null) => {
   if (!text) return '';
-  if (Array.isArray(text)) {
-    return text.join('<br>');
-  }
-  return text.replace(/\n/g, '<br>');
+  const joined = Array.isArray(text) ? text.join('\n') : text;
+  return sanitizeHtml(joined.replace(/\n/g, '<br>'));
 };
 
 const formatAnswerHtml = (text: string | undefined | null) => {
-  if (!text) return '<p>未作答</p>';
-
+  if (!text) return sanitizeHtml('<p>未作答</p>');
   const trimmed = text.trim();
-  if (/<[a-z][\s\S]*>/i.test(trimmed)) {
-    return trimmed;
-  }
-
-  return `<p>${trimmed.replace(/\n/g, '<br>')}</p>`;
+  // 即使用户原本输入的是 HTML，也走 sanitize 二次校验
+  return sanitizeHtml(trimmed.replace(/\n/g, '<br>'));
 };
 
 const preExportPdfHook = () => {

@@ -165,9 +165,10 @@ class MergeChunksView(APIView):
         
         task.status = FileUploadTask.Status.MERGING
         task.save()
-        
+
         result = merge_chunks_task.delay(str(task.id))
-        
+
+        transcode_task = None
         if enable_transcode:
             transcode_task = VideoTranscodeTask.objects.create(
                 user=request.user,
@@ -180,18 +181,15 @@ class MergeChunksView(APIView):
                 crf=crf,
                 status=VideoTranscodeTask.Status.PENDING
             )
-            
-            def start_transcode_after_merge(merge_result):
-                if merge_result.get('success'):
-                    transcode_task.original_file = merge_result.get('merged_file')
-                    transcode_task.save()
-                    transcode_video_task.delay(str(transcode_task.id))
-            
+            # 合并任务成功后会在 merge_chunks_task 内部链式触发 transcode_video_task
+            # 这里只需把转码任务记录下来，前端可通过 transcode_task_id 轮询状态
+
         return Response({
             'message': '合并任务已提交',
             'task_id': str(task.id),
             'merge_task_id': result.id,
-            'transcode_enabled': enable_transcode
+            'transcode_enabled': enable_transcode,
+            'transcode_task_id': str(transcode_task.id) if transcode_task else None,
         }, status=status.HTTP_202_ACCEPTED)
 
 

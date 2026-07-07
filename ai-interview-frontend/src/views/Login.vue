@@ -41,6 +41,7 @@ import type { FormInstance, FormRules } from 'element-plus';
 import { useAuthStore } from '@/store/modules/auth';
 import { useRoute, useRouter } from 'vue-router';
 import { Loading } from '@element-plus/icons-vue';
+import { getOAuthStateApi } from '@/api/modules/auth';
 
 const authStore = useAuthStore();
 const route = useRoute();
@@ -59,13 +60,22 @@ const loginRules = reactive<FormRules>({
 
 onMounted(async () => {
   const code = route.query.code as string;
+  const stateFromUrl = (route.query.state as string) || sessionStorage.getItem('oauth_state') || '';
   if (code) {
     isAuthenticating.value = true;
     try {
-      await authStore.loginWithGitHub({ code });
+      await authStore.loginWithGitHub({ code, state: stateFromUrl });
+      sessionStorage.removeItem('oauth_state');
       ElMessage.success('GitHub 授权登录成功！');
-    } catch (error) {
+    } catch (error: any) {
       console.error('GitHub 登录流程失败', error);
+      const code2 = error?.response?.data?.code;
+      if (code2 === 'oauth_link_required') {
+        // 由 OAuthCallback 风格的二次确认处理；这里引导用户去 /oauth/callback
+        ElMessage.warning(error.response.data.error || '该邮箱已注册，请确认是否关联。');
+        await router.push({ name: 'OAuthCallback', query: route.query });
+        return;
+      }
       ElMessage.error('GitHub 授权失败，请重试。');
       await router.replace({ query: {} });
       isAuthenticating.value = false;
@@ -82,21 +92,31 @@ const handleLogin = async () => {
       try {
         await authStore.loginWithCredentials(loginForm);
         ElMessage.success('登录成功！');
-      } catch (error) { console.error("登录失败", error); } 
+      } catch (error) { console.error("登录失败", error); }
       finally { loading.value = false; }
     }
   });
 };
 
-const handleGitHubLogin = () => {
+const handleGitHubLogin = async () => {
   const clientID = import.meta.env.VITE_GITHUB_CLIENT_ID;
   if (!clientID) {
     ElMessage.error('GitHub 登录未配置，请联系管理员。');
     return;
   }
-  const redirectUri = "http://localhost:5173/oauth/callback"; // 指向统一回调页
-  localStorage.setItem('oauth_flow', 'login'); // 设置登录标记
-  const githubAuthUrl = `https://github.com/login/oauth/authorize?client_id=${clientID}&redirect_uri=${redirectUri}&scope=user:email`;
+  // Sprint 1: 先向后端申请一次性 state，用于 OAuth CSRF 校验
+  let state = '';
+  try {
+    const { state: s } = await getOAuthStateApi();
+    state = s;
+    sessionStorage.setItem('oauth_state', state);
+  } catch (e) {
+    ElMessage.error('无法初始化 GitHub 登录，请稍后重试。');
+    return;
+  }
+  const redirectUri = window.location.origin + '/oauth/callback';
+  localStorage.setItem('oauth_flow', 'login');
+  const githubAuthUrl = `https://github.com/login/oauth/authorize?client_id=${clientID}&redirect_uri=${encodeURIComponent(redirectUri)}&scope=user:email&state=${encodeURIComponent(state)}`;
   window.location.href = githubAuthUrl;
 };
 </script>

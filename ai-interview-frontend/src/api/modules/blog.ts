@@ -77,6 +77,14 @@ export const createPostApi = (data: PostFormData): Promise<PostDetail> => create
 export const updatePostApi = (id: number, data: Partial<PostFormData>): Promise<PostDetail> => createOrUpdatePost(`/posts/${id}/`, 'patch', data);
 
 
+// --- 博客 AI 助手 ---
+export const aiOutlineApi = (payload: { title: string; brief?: string }): Promise<{ outline: string }> =>
+  request({ url: '/posts/ai/outline/', method: 'post', data: payload });
+
+export const aiPolishApi = (payload: { content: string }): Promise<{ content: string }> =>
+  request({ url: '/posts/ai/polish/', method: 'post', data: payload });
+
+
 // --- 列表与详情 API ---
 export const getPostListApi = (params?: any): Promise<PaginatedResponse<PostListItem>> => request({ url: '/posts/', method: 'get', params });
 export const getPostDetailApi = (id: number): Promise<PostDetail> => request({ url: `/posts/${id}/`, method: 'get' });

@@ -34,10 +34,30 @@ class RecursiveCommentSerializer(serializers.Serializer):
 class CommentSerializer(serializers.ModelSerializer):
     author = AuthorSerializer(read_only=True)
     replies = RecursiveCommentSerializer(many=True, read_only=True)
+    # Sprint 5: 校验 parent 必须是同一 Post 下的评论
+    parent = serializers.PrimaryKeyRelatedField(
+        queryset=Comment.objects.all(),
+        required=False,
+        allow_null=True,
+    )
 
     class Meta:
         model = Comment
         fields = ['id', 'author', 'content', 'created_at', 'parent', 'replies']
+        read_only_fields = []
+
+    def validate_parent(self, value):
+        """Sprint 5: parent 必须属于当前请求的 post，避免跨帖串扰。"""
+        if value is None:
+            return value
+        post_id = self.context.get('request').data.get('post') or self.initial_data.get('post')
+        # 兜底：从 instance 取 post_id（更新场景）
+        if not post_id and self.instance is not None:
+            post_id = self.instance.post_id
+        if post_id and value.post_id != int(post_id):
+            from rest_framework.exceptions import ValidationError
+            raise ValidationError({'parent': '父评论必须属于同一篇文章。'})
+        return value
 
 
 # 用于文章列表的简化版序列化器

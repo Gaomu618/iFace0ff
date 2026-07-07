@@ -9,7 +9,7 @@
         <span class="date-range">{{ formatDisplayDateRange(edu.dateRange) }}</span>
       </div>
       <!-- 【核心修改】 -->
-      <div v-if="edu.description" class="description" v-html="edu.description"></div>
+      <div v-if="edu.description" class="description" v-sanitize-html="edu.description"></div>
     </div>
   </div>
 </template>

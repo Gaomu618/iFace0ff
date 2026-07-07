@@ -32,7 +32,7 @@ class InterviewSession(models.Model):
     started_at = models.DateTimeField(null=True, blank=True, verbose_name='开始时间')
     finished_at = models.DateTimeField(null=True, blank=True, verbose_name='结束时间')
     created_at = models.DateTimeField(auto_now_add=True, verbose_name='创建时间')
-    report = models.JSONField(null=True, blank=True, verbose_name='面试报告')
+    report = models.JSONField(null=True, blank=True, default=dict, verbose_name='面试报告')
     updated_at = models.DateTimeField(auto_now=True, verbose_name='更新时间')
     
     recording_enabled = models.BooleanField(default=False, verbose_name='是否开启录像')
@@ -51,6 +51,11 @@ class InterviewSession(models.Model):
         verbose_name = '面试会话'
         verbose_name_plural = verbose_name
         ordering = ['-created_at']
+        indexes = [
+            # Sprint 4: 用户维度的"我的面试"列表与按状态筛选都依赖这两个组合索引
+            models.Index(fields=['user', '-created_at'], name='idx_session_user_created'),
+            models.Index(fields=['user', 'status'], name='idx_session_user_status'),
+        ]
 
     def __str__(self):
         return f'面试会话: {self.job_position} ({self.user.username})'

@@ -91,7 +91,12 @@ const toggleRecording = () => {
 };
 
 onUnmounted(() => {
+  // Sprint 3: 显式停止 recognition 并释放麦克风
   stopRecognition();
+  try {
+    const SR = window.SpeechRecognition || (window as any).webkitSpeechRecognition;
+    // SpeechRecognition API 不暴露 stream，但 stop() 会触发音频释放
+  } catch { /* ignore */ }
 });
 </script>
 

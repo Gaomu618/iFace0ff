@@ -4,9 +4,15 @@ from .models import AIModel, AISetting, Industry, JobPosition
 # system/admin.py
 @admin.register(AIModel)
 class AIModelAdmin(admin.ModelAdmin):
-    list_display = ('name', 'model_slug', 'base_url', 'is_active', 'supports_json_mode')
-    list_editable = ('is_active', 'supports_json_mode')
+    list_display = ('name', 'model_slug', 'base_url', 'is_active', 'supports_json_mode', 'is_default')
+    list_editable = ('is_active', 'supports_json_mode', 'is_default')
     search_fields = ('name', 'model_slug')
+
+    def save_model(self, request, obj, form, change):
+        # 切换默认时，先把同表里所有 is_default 清掉，避免多默认。
+        if obj.is_default:
+            AIModel.objects.filter(is_default=True).exclude(pk=obj.pk).update(is_default=False)
+        super().save_model(request, obj, form, change)
 
 @admin.register(AISetting)
 class AISettingAdmin(admin.ModelAdmin):

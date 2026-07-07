@@ -28,7 +28,19 @@ SECRET_KEY = os.getenv('SECRET_KEY')
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = os.getenv('DEBUG', 'False').lower() in ('true', '1', 't')
 
-ALLOWED_HOSTS = os.getenv('ALLOWED_HOSTS', '').split(',')
+
+def _split_csv_env(name: str, default: str = ''):
+    """读取逗号分隔的环境变量，过滤掉空字符串。
+
+    未设置或为空字符串时返回空列表（而非 ['']），避免 Django 把 '' 视为非法 host。
+    """
+    raw = os.getenv(name, default)
+    if not raw:
+        return []
+    return [item.strip() for item in raw.split(',') if item.strip()]
+
+
+ALLOWED_HOSTS = _split_csv_env('ALLOWED_HOSTS')
 
 
 # Application definition
@@ -47,6 +59,7 @@ INSTALLED_APPS = [
     'corsheaders',
     # 3rd party apps
     'rest_framework',
+    'rest_framework_simplejwt.token_blacklist',  # Sprint 3: JWT blacklist
     'django.contrib.sites',  # allauth 需要这个
     'allauth',  # allauth 核心
     'allauth.account',  # allauth 账户管理
@@ -181,14 +194,34 @@ REST_FRAMEWORK = {
     'DEFAULT_PERMISSION_CLASSES': [
         'rest_framework.permissions.IsAuthenticated',
     ],
-    # 默认的认证方案：使用 JWT
+    # 默认的认证方案：使用 JWT（兼容 cookie）
+    # Sprint 5: 把 simplejwt 默认换成 CookieJWTAuthentication，
+    # 这样 httpOnly cookie 自动鉴权，前端不需要在 Authorization 头贴 token。
     'DEFAULT_AUTHENTICATION_CLASSES': [
-        'rest_framework_simplejwt.authentication.JWTAuthentication',
+        'users.cookie_auth.CookieJWTAuthentication',
     ],
     #添加这一行来全局启用分页
     'DEFAULT_PAGINATION_CLASS': 'core.pagination.StandardResultsSetPagination',
 # 【核心新增】告诉 DRF 使用 spectacular 来生成 API schema
     'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
+    # Sprint 1 安全加固：默认限流配置。
+    # 所有视图可被显式 throttle_classes 覆盖；以下 anon/user 是兜底。
+    'DEFAULT_THROTTLE_CLASSES': [
+        'rest_framework.throttling.AnonRateThrottle',
+        'rest_framework.throttling.UserRateThrottle',
+    ],
+    'DEFAULT_THROTTLE_RATES': {
+        # 未认证：每分钟 30 次（够用、足以挡扫描器）
+        'anon': '30/min',
+        # 已认证：每分钟 120 次
+        'user': '120/min',
+        # 发送验证码：每 IP 每小时 10 次（业务侧另有邮箱维度限流）
+        'send_code': '10/hour',
+        # 登录/注册：每 IP 每分钟 5 次
+        'login': '5/min',
+        # OAuth 回调：每 IP 每分钟 10 次
+        'oauth': '10/min',
+    },
 }
 
 # Simple JWT 配置
@@ -197,9 +230,9 @@ from datetime import timedelta
 SIMPLE_JWT = {
     "ACCESS_TOKEN_LIFETIME": timedelta(hours=2),    # Access Token 有效期
     "REFRESH_TOKEN_LIFETIME": timedelta(days=7),     # Refresh Token 有效期
-    "ROTATE_REFRESH_TOKENS": False,
-    "BLACKLIST_AFTER_ROTATION": False,
-    "UPDATE_LAST_LOGIN": True, # 登录后更新 last_login 字段
+    "ROTATE_REFRESH_TOKENS": True,                   # Sprint 3: 刷新时换发新 refresh
+    "BLACKLIST_AFTER_ROTATION": True,                # Sprint 3: 旧 refresh 立即失效
+    "UPDATE_LAST_LOGIN": True,                       # 登录后更新 last_login 字段
 
     "ALGORITHM": "HS256",
     "SIGNING_KEY": SECRET_KEY, # 使用 Django 的 SECRET_KEY
@@ -235,7 +268,9 @@ SIMPLE_JWT = {
 #
 # 允许所有来源（开发时方便，生产环境请使用下面的白名单）
 CORS_ALLOW_ALL_ORIGINS = False  # 生产环境绝不能允许所有
-CORS_ALLOWED_ORIGINS = os.getenv('CORS_ALLOWED_ORIGINS', '').split(',')
+CORS_ALLOWED_ORIGINS = _split_csv_env('CORS_ALLOWED_ORIGINS')
+# Sprint 1：允许携带凭证（cookie）。需要打开 CORS_ALLOW_CREDENTIALS 才会接受 httpOnly cookie。
+CORS_ALLOW_CREDENTIALS = True
 # 确保 CSRF 信任我们的前端来源
 CSRF_TRUSTED_ORIGINS = CORS_ALLOWED_ORIGINS
 # 或者使用更安全的白名单模式
@@ -267,16 +302,7 @@ REDIS_HOST = os.getenv('REDIS_HOST', '127.0.0.1')
 REDIS_PORT = os.getenv('REDIS_PORT', '6379')
 
 
-CACHES = {
-    "default": {
-        "BACKEND": "django_redis.cache.RedisCache",
-        "LOCATION": f"redis://{REDIS_HOST}:{REDIS_PORT}/1", # 使用 Redis 的 1 号数据库
-        "OPTIONS": {
-            "CLIENT_CLASS": "django_redis.client.DefaultClient",
-        },
-        "TIMEOUT": 3600 # 默认缓存超时时间 (1小时)
-    }
-}
+# 原 CACHES 块已迁移到 USE_REDIS 分支（line 372 附近），此处不重复定义
 
 # --- EMAIL SETTINGS ---
 EMAIL_BACKEND = os.getenv('EMAIL_BACKEND', 'django.core.mail.backends.console.EmailBackend')
@@ -311,11 +337,17 @@ SOCIALACCOUNT_PROVIDERS = {
     'github': { 'SCOPE': [ 'user:email' ] }
 }
 
-# --- DJ-REST-AUTH CONFIGURATION (保持不变) ---
+# --- DJ-REST-AUTH CONFIGURATION (Sprint 1: httpOnly cookie) ---
 REST_AUTH = {
     'USE_JWT': True,
-    'JWT_AUTH_HTTPONLY': False,
+    # httpOnly 阻止 JS 读取，SameSite=Lax 防御 CSRF；DEBUG=False 时强制 Secure
+    'JWT_AUTH_HTTPONLY': True,
+    'JWT_AUTH_SAMESITE': 'Lax',
+    'JWT_AUTH_SECURE': not DEBUG,
     'TOKEN_MODEL': None,
+    # 让 dj_rest_auth 在登录/刷新时把 access/refresh 写入 cookie
+    'JWT_AUTH_COOKIE': 'ifaceoff_access',
+    'JWT_AUTH_REFRESH_COOKIE': 'ifaceoff_refresh',
 }
 
 # --- CELERY SETTINGS ---
@@ -327,7 +359,12 @@ REST_AUTH = {
 
 RABBITMQ_HOST = os.getenv('RABBITMQ_HOST', 'localhost')
 
-CELERY_BROKER_URL = f'amqp://guest:guest@{RABBITMQ_HOST}:5672//'
+# 本地无 RabbitMQ，默认用 Redis 当 broker
+USE_REDIS_BROKER = os.getenv('USE_REDIS_BROKER', 'true').lower() in ('true', '1', 't')
+if USE_REDIS_BROKER:
+    CELERY_BROKER_URL = f'redis://{REDIS_HOST}:{REDIS_PORT}/2'
+else:
+    CELERY_BROKER_URL = f'amqp://guest:guest@{RABBITMQ_HOST}:5672//'
 # 指定结果后端(Result Backend)的地址，用于存储任务执行结果
 CELERY_RESULT_BACKEND = f"redis://{REDIS_HOST}:{REDIS_PORT}/2"
 # 接受的内容类型
@@ -358,14 +395,46 @@ CELERY_BEAT_SCHEDULE = {
 #celery -A ai_interview_backend worker -l info -P gevent
 # celery -A ai_interview_backend beat -l info
 
-# 4. 配置 Channel Layer，使用 Redis
-CHANNEL_LAYERS = {
-    "default": {
-        "BACKEND": "channels_redis.core.RedisChannelLayer",
-        "CONFIG": {
-            # 【核心修改】使用 redis://host:port/db 的格式
-            # 注意：这里假设您的 REDIS_HOST 和 REDIS_PORT 变量已经定义好了
-            "hosts": [f"redis://{REDIS_HOST}:{REDIS_PORT}/3"],
+# 4. 配置 Channel Layer：本地已装 Redis 走 Redis，多进程可共享
+USE_REDIS = os.getenv('USE_REDIS', 'true').lower() in ('true', '1', 't')
+if USE_REDIS:
+    CHANNEL_LAYERS = {
+        "default": {
+            "BACKEND": "channels_redis.core.RedisChannelLayer",
+            "CONFIG": {
+                "hosts": [f"redis://{REDIS_HOST}:{REDIS_PORT}/3"],
+            },
         },
-    },
-}
+    }
+    CACHES = {
+        "default": {
+            "BACKEND": "django_redis.cache.RedisCache",
+            "LOCATION": f"redis://{REDIS_HOST}:{REDIS_PORT}/1",
+            "OPTIONS": {"CLIENT_CLASS": "django_redis.client.DefaultClient"},
+        }
+    }
+else:
+    CHANNEL_LAYERS = {
+        "default": {"BACKEND": "channels.layers.InMemoryChannelLayer"},
+    }
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+            "LOCATION": "ai-interview-cache",
+        }
+    }
+
+# ---------------------------------------------------------------------------
+# AI 服务 / ChromaDB（2026-06 全栈升级新增）
+# ---------------------------------------------------------------------------
+# 默认模型：interviews.ai_services 已经从环境变量 MINIMAX_MODEL 读取，
+# 这里再保留一个独立 key，方便其他模块（如 blog）也读得到。
+DEFAULT_LLM_MODEL_SLUG = os.getenv("MINIMAX_MODEL", "MiniMax-M3")
+
+# ChromaDB（向量库）配置。启动方式见 .env 注释：
+#   docker run -d --rm -p 8000:8000 --name chroma chromadb/chroma
+CHROMA_HOST = os.getenv("CHROMA_HOST", "localhost")
+CHROMA_PORT = int(os.getenv("CHROMA_PORT", "8000"))
+
+# Embedding 模型（fastembed 本地推理，CPU 即可）
+EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "BAAI/bge-small-zh-v1.5")

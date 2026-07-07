@@ -19,6 +19,7 @@ from .serializers import (
     TagSerializer, CommentSerializer, PostCreateUpdateSerializer,
 )
 from .permissions import IsOwnerOrReadOnly
+from interviews.ai_services import generate_post_outline, polish_post_content
 
 
 class CategoryViewSet(viewsets.ReadOnlyModelViewSet):
@@ -200,7 +201,7 @@ class PostViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['get'], url_path='recommendations')
     def recommendations(self, request, pk=None):
         """
-        获取一篇文章的推荐文章列表。
+        获取一篇文章的推荐文章列表（基于 ChromaDB 向量检索）。
         """
         post = self.get_object()
         cache_key = f"recommendations:{post.id}"
@@ -210,8 +211,8 @@ class PostViewSet(viewsets.ModelViewSet):
 
         # 2. 如果缓存未命中，则同步计算一次作为后备 (可选，但能提高鲁棒性)
         if recommended_ids is None:
-            from .recommendations import calculate_recommendations
-            recommended_ids = calculate_recommendations(post)
+            from .rag import recommend_posts
+            recommended_ids = recommend_posts(post.id, top_n=5)
             cache.set(cache_key, recommended_ids, timeout=3600)  # 存入缓存1小时
 
         if not recommended_ids:
@@ -225,6 +226,37 @@ class PostViewSet(viewsets.ModelViewSet):
         # 4. 序列化并返回
         serializer = PostListSerializer(recommended_posts, many=True, context={'request': request})
         return Response(serializer.data)
+
+    # --- 博客 AI 助手 ---
+
+    @action(detail=False, methods=['post'], url_path='ai/outline')
+    def ai_outline(self, request):
+        """
+        根据标题（+ 可选简介）生成 Markdown 大纲。
+        POST /api/v1/posts/ai/outline/
+        Body: { "title": "...", "brief": "..." }
+        Returns: { "outline": "..." }
+        """
+        title = (request.data.get('title') or '').strip()
+        brief = (request.data.get('brief') or '').strip()
+        if not title:
+            return Response({'error': '标题不能为空'}, status=status.HTTP_400_BAD_REQUEST)
+        outline = generate_post_outline(title, brief, request.user)
+        return Response({'outline': outline})
+
+    @action(detail=False, methods=['post'], url_path='ai/polish')
+    def ai_polish(self, request):
+        """
+        对 Markdown 内容整体润色。
+        POST /api/v1/posts/ai/polish/
+        Body: { "content": "..." }
+        Returns: { "content": "..." }
+        """
+        content = (request.data.get('content') or '').strip()
+        if not content:
+            return Response({'error': '文章内容不能为空'}, status=status.HTTP_400_BAD_REQUEST)
+        polished = polish_post_content(content, request.user)
+        return Response({'content': polished})
 
 
 class CommentViewSet(viewsets.ModelViewSet):

@@ -52,8 +52,12 @@ from users.models import User
 # --- 新增的结构化数据模型 ---
 # ai_interview_backend/resumes/models.py
 
+import logging
+
 from django.db import models
 from users.models import User
+
+logger = logging.getLogger(__name__)
 
 
 class Resume(models.Model):
@@ -71,7 +75,7 @@ class Resume(models.Model):
     parsed_content = models.TextField(blank=True, verbose_name='解析后的文本内容')
 
     # --- 【核心新增】用于存储 resume-design 的 JSON 数据 ---
-    content_json = models.JSONField(null=True, blank=True, verbose_name='在线简历JSON内容')
+    content_json = models.JSONField(null=True, blank=True, default=dict, verbose_name='在线简历JSON内容')
     # 【核心新增】用于存储模板标识符
     template_name = models.CharField(max_length=50, blank=True, default='default', verbose_name='模板名称')
     # --- 【提醒】原有的结构化字段可以暂时保留，用于兼容旧数据，未来可以移除 ---
@@ -85,7 +89,7 @@ class Resume(models.Model):
 
     is_default = models.BooleanField(default=False, verbose_name='是否默认简历')
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.DRAFT, verbose_name='状态')
-    optimization_suggestions = models.JSONField(null=True, blank=True, verbose_name='优化建议')
+    optimization_suggestions = models.JSONField(null=True, blank=True, default=dict, verbose_name='优化建议')
 
     created_at = models.DateTimeField(auto_now_add=True, verbose_name='创建时间')
     updated_at = models.DateTimeField(auto_now=True, verbose_name='更新时间')
@@ -100,9 +104,28 @@ class Resume(models.Model):
         verbose_name = '简历'
         verbose_name_plural = verbose_name
         ordering = ['-updated_at']
+        constraints = [
+            # Sprint 4: PG/SQLite 上可生效；MySQL 不支持 partial unique index，
+            # 因此额外用 post_save 信号兜底。
+            models.UniqueConstraint(
+                fields=['user'],
+                condition=models.Q(is_default=True),
+                name='unique_default_resume_per_user',
+            ),
+        ]
 
     def __str__(self):
         return f'{self.user.username} - {self.title}'
+
+    def save(self, *args, **kwargs):
+        """Sprint 4: MySQL 兼容 — 保存时如果 is_default=True，强制把该用户其他简历的 is_default 清掉。"""
+        super().save(*args, **kwargs)
+        if self.is_default:
+            (Resume.objects
+                .filter(user=self.user)
+                .exclude(pk=self.pk)
+                .filter(is_default=True)
+                .update(is_default=False))
 
 
 # 【提醒】Education, WorkExperience 等子模型现在与新编辑器不再直接关联，

@@ -11,9 +11,9 @@
       class="added-modules-list"
     >
       <template #item="{ element }">
-        <div 
+        <div
           class="added-module-item"
-          :class="{ 'is-active': false }" 
+          :class="{ 'is-active': element.id === editorStore.selectedComponentId }"
           @click="scrollToModule(element.id)"
         >
           <el-icon class="drag-indicator"><Rank /></el-icon>
@@ -45,8 +45,9 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue';
+import { ref, computed, nextTick } from 'vue';
 import draggable from 'vuedraggable';
+import { ElMessage } from 'element-plus';
 import { useResumeEditorStore, type ResumeComponent } from '@/store/modules/resumeEditor';
 import { allTemplates, type ModuleTemplate } from '@/resume-templates/template-definitions';
 import { Rank, Close, Plus } from '@element-plus/icons-vue';
@@ -82,7 +83,22 @@ const addModule = (template: ModuleTemplate) => {
 };
 
 const scrollToModule = (moduleId: string) => {
-  console.log('Scroll to:', moduleId);
+  // 1. 选中该模块（画布上对应元素会加上 .is-selected 高亮）
+  editorStore.selectComponent(moduleId);
+
+  // 2. 等待 DOM 更新（class 变化 nextTick）后滚动到对应画布模块
+  void nextTick(() => {
+    // 画布容器可滚动；这里查找任意一个匹配的画布节点
+    const target = document.querySelector<HTMLElement>(
+      `.canvas-component-item.is-selected, [data-component-id="${moduleId}"]`,
+    );
+    if (target) {
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } else {
+      // 画布可能尚未渲染该模块，提示一下
+      ElMessage.warning('画布上找不到该模块，请确认已添加到简历');
+    }
+  });
 };
 </script>
 

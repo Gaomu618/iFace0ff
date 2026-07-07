@@ -5,7 +5,7 @@
       <span class="legend-item added">新增内容</span>
       <span class="legend-item deleted">删除内容</span>
     </div>
-    <div class="diff-content" v-html="diffHtml"></div>
+    <div class="diff-content" v-sanitize-html="diffHtml"></div>
   </div>
 </template>
 

@@ -12,12 +12,43 @@ class AIModel(models.Model):
     is_active = models.BooleanField(default=True, verbose_name='是否启用')
     # 【核心新增】新增一个布尔字段来标记是否支持 JSON Mode
     supports_json_mode = models.BooleanField(default=True, verbose_name='支持 JSON 模式')
+    # 【升级 2026-06】全局默认模型：is_default=True 的行作为系统默认；最多只能有一行
+    is_default = models.BooleanField(default=False, db_index=True, verbose_name='系统默认模型')
+
     class Meta:
         verbose_name = 'AI 模型'
         verbose_name_plural = verbose_name
+        constraints = [
+            # Sprint 4: 跨方言兼容的唯一约束 — 用 UniqueConstraint + condition (PostgreSQL/SQLite 支持 partial index;
+            # MySQL 5.7+ 忽略 condition，仅做普通 unique，但配合 clean() 也能阻挡直写 ORM 的错误用法)。
+            models.UniqueConstraint(
+                fields=['is_default'],
+                condition=models.Q(is_default=True),
+                name='unique_default_ai_model',
+            ),
+        ]
 
     def __str__(self):
-        return self.name
+        return f"{self.name}{' (默认)' if self.is_default else ''}"
+
+    def clean(self):
+        from django.core.exceptions import ValidationError
+        if self.is_default:
+            qs = AIModel.objects.filter(is_default=True).exclude(pk=self.pk)
+            if qs.exists():
+                raise ValidationError({'is_default': '只能有一个系统默认模型，请先取消其他默认行。'})
+
+    def save(self, *args, **kwargs):
+        """
+        Sprint 5: MySQL 不支持 partial unique index 的兜底。
+        如果本次保存后 is_default=True，把其它 is_default=True 的行批量清掉。
+        """
+        super().save(*args, **kwargs)
+        if self.is_default:
+            (AIModel.objects
+                .filter(is_default=True)
+                .exclude(pk=self.pk)
+                .update(is_default=False))
 
 
 # 2. AISetting 模型

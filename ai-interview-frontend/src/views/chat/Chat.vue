@@ -22,6 +22,7 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted } from 'vue';
 import { useRoute } from 'vue-router'; // <-- 导入 useRoute
+import { ElMessage } from 'element-plus';
 import ConversationList from '@/components/chat/ConversationList.vue';
 import ChatWindow from '@/components/chat/ChatWindow.vue';
 import { useChatStore } from '@/store/modules/chat';
@@ -33,8 +34,13 @@ onMounted(() => {
   // 【核心新增】检查 URL 中是否带有 userId 参数
   const userId = route.params.userId;
   if (userId && typeof userId === 'string') {
-    // 如果有，则立即调用 action 发起对话
-    chatStore.startAndSelectConversation(parseInt(userId, 10));
+    // Sprint 3: 防御 NaN 透传到后端
+    const parsed = Number.parseInt(userId, 10);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      chatStore.startAndSelectConversation(parsed);
+    } else {
+      ElMessage.warning('无效的对话对象 ID');
+    }
   }
 });
 

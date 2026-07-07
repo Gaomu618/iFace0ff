@@ -66,21 +66,11 @@ fonttools==4.56.0
 fqdn==1.5.1
 frozenlist==1.5.0
 gevent==25.9.1
-google==3.0.0
-google-ai-generativelanguage==0.6.15
-google-api-core==2.25.1
-google-api-python-client==2.177.0
-google-auth==2.40.3
-google-auth-httplib2==0.2.0
-google-generativeai==0.8.5
-googleapis-common-protos==1.70.0
 greenlet==3.2.4
 grpcio==1.74.0
-grpcio-status==1.71.2
 gunicorn==22.0.0
 h11==0.14.0
 httpcore==1.0.7
-httplib2==0.22.0
 httptools==0.6.4
 httpx==0.28.1
 idna==3.10
@@ -233,3 +223,7 @@ channels>=4.0.0
 channels-redis>=4.2.0
 daphne>=4.0.0
 ffmpeg-python>=0.2.0
+
+# 2026-06 全栈升级新增
+chromadb>=0.5.0
+# fastembed>=0.3.0   # 备选：环境允许下载 HF 模型时改用 BAAI/bge-small-zh-v1.5；当前环境 SSL 受限，临时回退到 sklearn TF-IDF

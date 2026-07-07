@@ -160,14 +160,15 @@ router.beforeEach(async (to, _from, next) => {
         loading.setText('发现正在进行的面试...');
         
         try {
+          // Sprint 1: job_position 来自后端、可能由用户自填，禁用 dangerouslyUseHTMLString，
+          // 改用纯文本插值，避免 XSS 弹窗。
           await ElMessageBox.confirm(
-            `我们发现您有一个正在进行的 <strong>${res.job_position}</strong> 面试，是否要继续？`,
+            `我们发现您有一个正在进行的「${res.job_position}」面试，是否要继续？`,
             '欢迎回来！',
             {
               confirmButtonText: '继续面试',
               cancelButtonText: '稍后处理',
               type: 'info',
-              dangerouslyUseHTMLString: true,
             }
           );
           loading.close();

@@ -85,14 +85,20 @@ const handleAnalysisPageChange = (page: number) => {
   fetchAnalysisHistory();
 };
 
-const handleAbandon = async (_sessionId: string) => {
+const handleAbandon = async (sessionId: string | number) => {
   try {
     await ElMessageBox.confirm('确定要放弃这次进行中的面试吗？', '确认', { type: 'warning' });
-    await abandonUnfinishedInterviewApi();
-    ElMessage.success('面试已放弃');
-    fetchInterviewHistory();
+    const res = await abandonUnfinishedInterviewApi(sessionId);
+    if (res.abandoned) {
+      ElMessage.success('面试已放弃');
+      fetchInterviewHistory();
+    } else {
+      ElMessage.warning(res.message || '该面试无法放弃（可能已完成）');
+      fetchInterviewHistory();
+    }
   } catch (error) {
-    if (error !== 'cancel') ElMessage.info('操作已取消');
+    // axios 拦截器已经弹过 toast，这里不重复弹
+    fetchInterviewHistory();
   }
 };
 

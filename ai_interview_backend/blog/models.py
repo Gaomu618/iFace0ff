@@ -91,8 +91,11 @@ class Comment(models.Model):
                                verbose_name="评论者")
     content = models.TextField(verbose_name="评论内容 (Markdown)")
 
-    parent = models.ForeignKey('self', on_delete=models.CASCADE, null=True, blank=True, related_name='replies',
-                               verbose_name="父评论")
+    parent = models.ForeignKey(
+        'self', on_delete=models.SET_NULL, null=True, blank=True, related_name='replies',
+        verbose_name="父评论",
+        help_text="Sprint 2: 改用 SET_NULL，删除顶层评论不会摧毁整条回复链。",
+    )
 
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     updated_at = models.DateTimeField(auto_now=True)

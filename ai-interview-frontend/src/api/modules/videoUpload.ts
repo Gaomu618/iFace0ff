@@ -105,14 +105,14 @@ export class VideoUploader {
   }
 
   async upload(file: Blob, filename: string): Promise<string> {
-    console.log('[VideoUpload] 开始上传，文件名:', filename, '文件大小:', file.size);
+    if (import.meta.env.DEV) console.log('[VideoUpload] 开始上传，文件名:', filename, '文件大小:', file.size);
     
     const initResponse = await initUploadApi(filename, file.size);
     this.taskId = initResponse.task_id || initResponse.upload_id;
     this.chunkSize = initResponse.chunk_size || this.chunkSize;
     this.totalChunks = initResponse.total_chunks || Math.ceil(file.size / this.chunkSize);
 
-    console.log('[VideoUpload] 初始化完成，taskId:', this.taskId, '总分片数:', this.totalChunks);
+    if (import.meta.env.DEV) console.log('[VideoUpload] 初始化完成，taskId:', this.taskId, '总分片数:', this.totalChunks);
 
     const chunks = this.splitFile(file);
     
@@ -130,13 +130,13 @@ export class VideoUploader {
       this.onProgress?.(progress);
     }
 
-    console.log('[VideoUpload] 分片上传完成，开始合并...');
+    if (import.meta.env.DEV) console.log('[VideoUpload] 分片上传完成，开始合并...');
     
     const mergeResponse = await mergeUploadApi({
       task_id: this.taskId,
     });
 
-    console.log('[VideoUpload] 合并完成，返回task_id:', mergeResponse.task_id);
+    if (import.meta.env.DEV) console.log('[VideoUpload] 合并完成，返回task_id:', mergeResponse.task_id);
     return mergeResponse.task_id || this.taskId;
   }
 

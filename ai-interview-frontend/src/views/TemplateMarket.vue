@@ -28,30 +28,36 @@
 import { onMounted } from 'vue';
 import { useTemplateStore } from '@/store/modules/template';
 import type { ResumeTemplateItem } from '@/api/modules/template';
-import { ElRow, ElCol, ElCard, ElButton } from 'element-plus';
+import { ElRow, ElCol, ElCard, ElButton, ElMessage } from 'element-plus';
 import { useRouter } from 'vue-router';
-import { useResumeEditorStore } from '@/store/modules/resumeEditor'; // 假设
+import { useResumeEditorStore } from '@/store/modules/resumeEditor';
 
 const templateStore = useTemplateStore();
 const router = useRouter();
-const editorStore = useResumeEditorStore(); // 假设
+const editorStore = useResumeEditorStore();
 
 onMounted(() => {
   templateStore.fetchTemplates();
 });
 
-const useThisTemplate = (template: ResumeTemplateItem) => {
-  // 这里的逻辑可以更复杂，例如询问用户是想覆盖当前简历还是新建
-  // 简化版：直接应用到编辑器，并跳转回去
-  // 您需要确保 editorStore 有这个 action
-  editorStore.applyTemplateStructure(template.structure_json); 
-  
-  // 假设您有一个 resumeId 在 store 中
+const useThisTemplate = async (template: ResumeTemplateItem) => {
+  // 1. 先把模板结构应用到 store（UI 立即可见）
+  editorStore.applyTemplateStructure(template.structure_json);
+
   const resumeId = editorStore.resumeMeta?.id;
   if (resumeId) {
+    // 2. 持久化到后端（异步），失败给出提示但仍允许跳转到编辑器
+    try {
+      await editorStore.saveResume();
+      ElMessage.success(`已应用模板：${template.name}`);
+    } catch (e) {
+      console.error('保存模板失败:', e);
+      ElMessage.warning('模板已加载到编辑器，但保存到服务器失败');
+    }
     router.push({ name: 'ResumeEditor', params: { id: resumeId } });
   } else {
-    // 或者跳转到简历列表页去新建
+    // 没有当前简历，跳到简历管理页让用户新建后再应用
+    ElMessage.info('请先选择一份简历，再应用模板');
     router.push({ name: 'ResumeManagement' });
   }
 };

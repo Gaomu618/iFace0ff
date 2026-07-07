@@ -2,6 +2,7 @@
 import { defineStore } from 'pinia';
 import { getAISettingsApi } from '@/api/modules/system';
 import type { AIModelItem } from '@/api/modules/system';
+import { useAuthStore } from './auth';
 
 export const useSystemStore = defineStore('system', {
   state: () => ({
@@ -14,6 +15,10 @@ export const useSystemStore = defineStore('system', {
   actions: {
     async fetchUserSettings() {
       if (this.userDefaultModel) return; // 避免重复获取
+      // 【核心修复】未登录时直接跳过；GET /api/v1/settings/ai/ 需要鉴权，
+      // 调它会触发全局 401 拦截器弹"Token 已过期"的误导性提示。
+      const authStore = useAuthStore();
+      if (!authStore.isAuthenticated) return;
       this.isLoading = true;
       try {
         const settings = await getAISettingsApi();

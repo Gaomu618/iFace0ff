@@ -4,11 +4,12 @@ from allauth.socialaccount.models import SocialAccount
 from .models import User
 
 
-# 【新增】为 SocialAccount 创建一个序列化器
+# 【新增】为 SocialAccount 创建一个精简的序列化器
+# Sprint 5: 不再暴露 extra_data（原始 GitHub profile payload，可能含 access_token 等敏感字段）。
 class SocialAccountSerializer(serializers.ModelSerializer):
     class Meta:
         model = SocialAccount
-        fields = ('id', 'provider', 'uid', 'last_login', 'date_joined', 'extra_data')
+        fields = ('id', 'provider', 'uid', 'last_login', 'date_joined')
 
 
 class UserProfileSerializer(serializers.ModelSerializer):

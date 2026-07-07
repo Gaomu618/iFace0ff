@@ -5,6 +5,7 @@ import { getConversationsApi, getMessagesApi, startConversationApi } from '@/api
 import type { Conversation, Message } from '@/api/modules/chat';
 import { ElMessage } from 'element-plus';
 import { useAuthStore } from './auth';
+import { getWsTokenApi } from '@/api/modules/auth';
 
 interface ChatState {
   conversations: Conversation[];
@@ -83,7 +84,7 @@ export const useChatStore = defineStore('chat', {
       }
       
       // 建立或切换 WebSocket 连接
-      this.connectWebSocket();
+      this.connectWebSocket().catch(() => { /* 内部已 toast */ });
     },
     
     /**
@@ -118,7 +119,7 @@ export const useChatStore = defineStore('chat', {
     /**
      * 建立 WebSocket 连接
      */
-    connectWebSocket() {
+    async connectWebSocket() {
       // 1. 清理旧连接
       if (this.socket) {
         this.socket.close();
@@ -127,9 +128,8 @@ export const useChatStore = defineStore('chat', {
 
       const authStore = useAuthStore();
       const currentUser = authStore.user;
-      const token = authStore.token;
 
-      if (!currentUser || !token) return;
+      if (!currentUser) return;
 
       // 2. 找到聊天对象
       const otherUser = this.activeConversation.participants.find(p => p.id !== currentUser.id);
@@ -139,28 +139,36 @@ export const useChatStore = defineStore('chat', {
 
       // 3. 构建 WebSocket URL (适配环境变量和生产环境)
       let wsBaseUrl = '';
-
-      // 策略 A: 如果配置了环境变量 (开发环境)，直接使用配置的地址 (ws://127.0.0.1:8000)
       if (import.meta.env.VITE_WS_URL) {
         wsBaseUrl = import.meta.env.VITE_WS_URL;
-      } 
-      // 策略 B: 否则 (生产环境)，根据当前 URL 自动推断 (ws://your-domain.com)
-      else {
+      } else {
         const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
         wsBaseUrl = `${protocol}://${window.location.host}`;
       }
 
-      // 拼接完整路径
-      const wsUrl = `${wsBaseUrl}/ws/chat/${otherUser.id}/?token=${token}`;
+      // 4. Sprint 1: 不再把 JWT 放到 query string，改用一次性短期 token 走 subprotocol
+      // 通过 /auth/ws-token/ 申请（基于 cookie 自动鉴权），TTL 60s，握手时即失效。
+      let wsToken: string;
+      try {
+        const { token } = await getWsTokenApi();
+        wsToken = token;
+      } catch (e) {
+        this.connectionStatus = 'error';
+        ElMessage.error('聊天连接失败：无法获取会话令牌。');
+        return;
+      }
 
-      console.log('Connecting to WebSocket:', wsUrl);
+      // 5. 拼接完整路径（URL 不再含 token）
+      const wsUrl = `${wsBaseUrl}/ws/chat/${otherUser.id}/`;
 
-      this.socket = new WebSocket(wsUrl);
+      // 子协议：浏览器会把第一个 subprotocol 字符串原样回传，
+      // 中间件 WsTokenAuthMiddleware 读取后验证。
+      this.socket = new WebSocket(wsUrl, ['ws-auth.v1', `ws-auth.v1 ${wsToken}`]);
 
       // 4. 事件监听
       this.socket.onopen = () => {
         this.connectionStatus = 'connected';
-        console.log('Chat WebSocket connected');
+        if (import.meta.env.DEV) console.log('Chat WebSocket connected');
       };
 
       this.socket.onmessage = (event) => {
@@ -208,7 +216,7 @@ export const useChatStore = defineStore('chat', {
 
       this.socket.onclose = () => {
         this.connectionStatus = 'disconnected';
-        console.log('Chat WebSocket disconnected.');
+        if (import.meta.env.DEV) console.log('Chat WebSocket disconnected.');
       };
       
       this.socket.onerror = (error) => {

@@ -22,8 +22,8 @@ urlpatterns = [
     # 【核心修正】将所有业务 API 都放在 'api/v1/' 命名空间下
     path('api/v1/', include([
         path('auth/', include('users.urls')),
-        path('auth/login/', TokenObtainPairView.as_view(), name='token_obtain_pair'),
-        path('auth/token/refresh/', TokenRefreshView.as_view(), name='token_refresh'),
+        # Sprint 5: 移除外层默认的 TokenObtainPairView / TokenRefreshView，
+        # users.urls 内部的 CookieLoginView / TokenRefreshCookieView 会同时写 httpOnly cookie。
         path('', include('resumes.urls')),
         path('', include('interviews.urls')),
         path('', include('system.urls')),

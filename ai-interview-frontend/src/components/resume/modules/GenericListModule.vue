@@ -8,7 +8,7 @@
         <span class="sub-info">{{ item.subtitle }}</span>
       </div>
       <!-- 【核心修改】 -->
-      <div v-if="item.description" class="description" v-html="item.description"></div>
+      <div v-if="item.description" class="description" v-sanitize-html="item.description"></div>
     </div>
   </div>
 </template>

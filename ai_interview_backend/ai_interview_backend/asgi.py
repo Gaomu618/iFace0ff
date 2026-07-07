@@ -5,12 +5,12 @@ os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'ai_interview_backend.settings')
 django_asgi_app = get_asgi_application()
 
 from channels.routing import ProtocolTypeRouter, URLRouter
-from chat.middleware import JwtAuthMiddleware
+from chat.middleware import WsTokenAuthMiddleware
 import chat.routing
 
 application = ProtocolTypeRouter({
     "http": django_asgi_app,
-    "websocket": JwtAuthMiddleware(
+    "websocket": WsTokenAuthMiddleware(
         URLRouter(
             # 这里直接使用 chat.routing 定义的列表
             # 这样 ws/chat/1/ 就能被正确匹配

@@ -15,7 +15,7 @@ class ResumeAnalysisReport(models.Model):
     jd_text = models.TextField(verbose_name='目标岗位JD')
 
     # 存储AI返回的完整JSON报告
-    report_data = models.JSONField(verbose_name='AI分析报告JSON')
+    report_data = models.JSONField(default=dict, verbose_name='AI分析报告JSON')
 
     # 冗余一些关键字段，方便在列表页快速展示和筛选
     overall_score = models.IntegerField(default=0, verbose_name='综合匹配度得分')

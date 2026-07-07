@@ -8,10 +8,12 @@ import {
 // 【核心修正】移除未使用的 Files 和 Operation
 import { ArrowLeft, ArrowRight, Plus, MagicStick, CaretTop, CaretBottom } from '@element-plus/icons-vue';
 import type { UploadRequestOptions } from 'element-plus';
-import { 
-  getPostDetailApi, createPostApi, updatePostApi, 
-  getCategoryListApi, getTagListApi 
+import {
+  getPostDetailApi, createPostApi, updatePostApi,
+  getCategoryListApi, getTagListApi,
+  aiOutlineApi, aiPolishApi,
 } from '@/api/modules/blog';
+import { uploadFileApi } from '@/api/modules/common';
 import type { PostFormData, Category, Tag } from '@/api/modules/blog';
 import MarkdownEditor from '@/components/common/MarkdownEditor.vue';
 import { useEditorStore } from '@/store/modules/editor';
@@ -55,11 +57,12 @@ const onGetCatalog = (list: CatalogItem[]) => {
   catalog.value = list;
 };
 
-// 【核心修复】修正滚动逻辑
+// 【核心修复】修正滚动逻辑：使用 anchor.id（slug）而不是 anchor.text
 const handleAnchorClick = (anchor: CatalogItem) => {
   const preview = document.querySelector('.md-editor-preview-wrapper');
   if (preview) {
-    const heading = preview.querySelector(`[id="${anchor.text}"]`) as HTMLElement;
+    // md-editor-v3 会把 anchor.id 渲染到对应 heading 元素的 id 属性上
+    const heading = preview.querySelector(`[id="${anchor.id}"]`) as HTMLElement;
     if (heading) {
       preview.scrollTo({
         top: heading.offsetTop,
@@ -103,20 +106,38 @@ onUnmounted(() => {
   editorStore.resetState();
 });
 
-const handleCoverSuccess = (uploadFile: any) => {
-  postData.cover_image = URL.createObjectURL(uploadFile.raw!);
-  postData.cover_image_file = uploadFile.raw!;
+const coverUploading = ref(false);
+
+const handleCoverSuccess = async (uploadFile: any) => {
+  const file: File | undefined = uploadFile?.raw;
+  if (!file) return;
+  coverUploading.value = true;
+  try {
+    const res = await uploadFileApi(file, 'post_covers');
+    // 后端返回 { file_url: "/media/post_covers/xxx.jpg" } —— 转成可访问的 URL
+    const backendBase = (import.meta.env.VITE_API_BASE_URL as string).replace(/\/api\/v1\/?$/, '');
+    const fullUrl = res.file_url.startsWith('http')
+      ? res.file_url
+      : `${backendBase}${res.file_url}`;
+    postData.cover_image = fullUrl;
+    postData.cover_image_file = file; // 提交时作为 multipart 上传
+    ElMessage.success('封面上传成功');
+  } catch (error) {
+    ElMessage.error('封面上传失败');
+    console.error(error);
+  } finally {
+    coverUploading.value = false;
+  }
 };
 
-const customHttpRequest = (options: UploadRequestOptions): Promise<void> => {
-  handleCoverSuccess({ raw: options.file });
-  return Promise.resolve();
+const customHttpRequest = async (options: UploadRequestOptions): Promise<void> => {
+  await handleCoverSuccess({ raw: options.file });
 };
 
 const handleSave = async (status: 'draft' | 'published') => {
   postData.status = status;
   let newPostId: number | null = null;
-  
+
   try {
     if (isNewPost.value) {
       const newPost = await createPostApi(postData);
@@ -135,6 +156,55 @@ const handleSave = async (status: 'draft' | 'published') => {
     router.push({ name: 'PostDetail', params: { id: newPostId } });
   } else {
     router.push({ name: 'BlogHome' });
+  }
+};
+
+// --- AI 助手 ---
+
+const aiWorking = ref(false);
+
+const handleGenerateOutline = async () => {
+  if (!postData.title?.trim()) {
+    ElMessage.warning('请先填写标题');
+    return;
+  }
+  aiWorking.value = true;
+  try {
+    const { outline } = await aiOutlineApi({
+      title: postData.title,
+      brief: postData.excerpt || '',
+    });
+    // 大纲直接覆盖正文（用户可手动改）
+    postData.content = outline;
+    ElMessage.success('大纲已生成，可继续编辑');
+  } catch (e) {
+    console.error(e);
+    ElMessage.error('大纲生成失败');
+  } finally {
+    aiWorking.value = false;
+  }
+};
+
+const handlePolishContent = async () => {
+  if (!postData.content?.trim()) {
+    ElMessage.warning('正文为空，先写点东西再润色');
+    return;
+  }
+  aiWorking.value = true;
+  ElMessage.info('正在润色全文，耗时较长请稍候...');
+  try {
+    const { content } = await aiPolishApi({ content: postData.content });
+    if (content && content !== postData.content) {
+      postData.content = content;
+      ElMessage.success('润色完成');
+    } else {
+      ElMessage.info('未发现可润色内容');
+    }
+  } catch (e) {
+    console.error(e);
+    ElMessage.error('润色失败');
+  } finally {
+    aiWorking.value = false;
   }
 };
 </script>
@@ -211,9 +281,17 @@ const handleSave = async (status: 'draft' | 'published') => {
                     </el-col>
                     <el-col :span="8">
                       <el-form-item label="封面图">
-                        <el-upload class="cover-uploader" action="#" :show-file-list="false" :http-request="customHttpRequest">
-                          <img v-if="postData.cover_image" :src="postData.cover_image" class="cover-image" />
-                          <el-icon v-else class="cover-uploader-icon"><Plus /></el-icon>
+                        <el-upload
+                          class="cover-uploader"
+                          action="#"
+                          :show-file-list="false"
+                          :http-request="customHttpRequest"
+                          :disabled="coverUploading"
+                        >
+                          <div v-loading="coverUploading" class="cover-wrapper">
+                            <img v-if="postData.cover_image" :src="postData.cover_image" class="cover-image" />
+                            <el-icon v-else class="cover-uploader-icon"><Plus /></el-icon>
+                          </div>
                         </el-upload>
                       </el-form-item>
                     </el-col>
@@ -238,8 +316,22 @@ const handleSave = async (status: 'draft' | 'published') => {
             <div class="ai-assistant-module">
               <h4><el-icon><MagicStick /></el-icon> AI 助手</h4>
               <p class="ai-model-info">当前模型: {{ systemStore.activeModelName }}</p>
-              <el-button type="primary" plain>生成大纲</el-button>
-              <el-button type="primary" plain>润色全文</el-button>
+              <el-button
+                type="primary"
+                plain
+                :loading="aiWorking"
+                :disabled="aiWorking"
+                class="ai-btn"
+                @click="handleGenerateOutline"
+              >生成大纲</el-button>
+              <el-button
+                type="primary"
+                plain
+                :loading="aiWorking"
+                :disabled="aiWorking"
+                class="ai-btn"
+                @click="handlePolishContent"
+              >润色全文</el-button>
             </div>
           </div>
         </el-aside>

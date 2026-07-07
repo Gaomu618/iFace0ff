@@ -1,4 +1,6 @@
 # resumes/views.py
+import logging
+
 from rest_framework import viewsets, permissions, status
 from rest_framework.response import Response
 from .models import Resume, Education, WorkExperience, ProjectExperience, Skill
@@ -12,6 +14,9 @@ from .serializers import (
 )
 # 【新增】导入简历解析服务
 from .services import extract_text_from_file
+from users.upload_validators import validate_resume_file
+
+logger = logging.getLogger(__name__)
 
 class ResumeViewSet(viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated]
@@ -37,6 +42,16 @@ class ResumeViewSet(viewsets.ModelViewSet):
             file_obj = request.FILES['file']
             title = request.data.get('title', file_obj.name) # 如果没提供标题，用文件名
 
+            # Sprint 3: MIME + magic-bytes 校验，防止 .html/.exe 等伪装成简历
+            try:
+                validate_resume_file(file_obj)
+            except Exception as e:
+                msg = str(e)
+                if hasattr(e, 'messages'):
+                    msg = '; '.join(e.messages)
+                logger.warning("简历上传被拒: %s (user=%s, name=%s)", msg, request.user.id, file_obj.name)
+                return Response({'error': f'简历校验失败: {msg}'}, status=status.HTTP_400_BAD_REQUEST)
+
             # 创建一个初始的 Resume 实例并保存文件
             resume_instance = Resume(user=request.user, title=title, file=file_obj)
             resume_instance.save() # 这里会触发文件保存到 media/resumes/
@@ -48,13 +63,13 @@ class ResumeViewSet(viewsets.ModelViewSet):
 
                 if extracted_text:
                     resume_instance.parsed_content = extracted_text
-                    resume_instance.status = Resume.Status.PARSED # 标记为“已解析”
+                    resume_instance.status = Resume.Status.PARSED # 标记为"已解析"
                     resume_instance.save()
                 else:
-                    resume_instance.status = Resume.Status.FAILED # 标记为“解析失败”
+                    resume_instance.status = Resume.Status.FAILED # 标记为"解析失败"
                     resume_instance.save()
             except Exception as e:
-                print(f"解析简历文件失败: {e}")
+                logger.exception("解析简历文件失败: %s", e)
                 resume_instance.status = Resume.Status.FAILED
                 resume_instance.save()
 
@@ -95,7 +110,9 @@ class BaseResumeDetailViewSet(viewsets.ModelViewSet):
             resume = Resume.objects.get(id=resume_pk, user=self.request.user)
             serializer.save(resume=resume)
         except Resume.DoesNotExist:
-            pass
+            # 让 DRF 返回 404 而不是悄悄吞掉错误
+            from django.http import Http404
+            raise Http404("简历不存在或不属于当前用户")
 
 class EducationViewSet(BaseResumeDetailViewSet):
     queryset = Education.objects.all()

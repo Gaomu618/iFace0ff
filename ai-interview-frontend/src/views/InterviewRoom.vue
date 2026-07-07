@@ -80,9 +80,22 @@
            <el-button type="primary" size="large" @click="submitAnswer" :loading="isSubmitting" :disabled="!userAnswer.trim()" class="w-full transition-all duration-300 hover:shadow-lg hover:-translate-y-1">
             {{ isSubmitting ? '处理中...' : '确认并进入下一题' }}
           </el-button>
-          <el-button type="danger" @click="() => confirmFinishInterview()" :loading="isFinishing" class="w-full" plain>
-            {{ isFinishing ? '正在结束...' : '结束面试' }}
-          </el-button>
+          <el-tooltip
+            :content="canFinish ? '点击结束本次面试并生成报告' : '至少回答一道题后才能结束面试'"
+            placement="top"
+            :disabled="isFinishing"
+          >
+            <el-button
+              type="danger"
+              @click="confirmFinishInterview"
+              :loading="isFinishing"
+              :disabled="!canFinish"
+              class="w-full"
+              plain
+            >
+              {{ isFinishing ? '正在结束...' : `结束面试 (${answeredCount}/${totalCount})` }}
+            </el-button>
+          </el-tooltip>
         </div>
         <div v-if="sessionInfo?.recording_enabled" class="recording-status glass-card p-4">
           <h3 class="uppercase text-xs font-semibold text-gray-400 tracking-wider mb-3">录像状态</h3>
@@ -130,6 +143,9 @@ const streamedQuestionText = ref('');
 const lastFeedback = ref('');
 const isSubmitting = ref(false);
 const isFinishing = ref(false);
+// Sprint 3: 流式追问的 abort 句柄，组件卸载时调用 abort() 取消
+const streamAbortRef = ref<AbortController | null>(null);
+const streamHandleRef = ref<{ cancel: () => void } | null>(null);
 const { modelsLoaded, emotions, loadModels, detectFace, getPrimaryEmotion } = useFaceApi();
 const { isSpeaking, isPaused, speak, pause, resume, cancel } = useTTS();
 const videoRef = ref<HTMLVideoElement | null>(null);
@@ -165,45 +181,91 @@ const toggleSpeech = () => {
   } else { speak(textToSpeak); }
 };
 
-// [核心修正 1/2] 新增 HTML 清洗函数
-const sanitizeHtml = (dirtyHtml: string): string => {
-  const tempDiv = document.createElement('div');
-  tempDiv.innerHTML = dirtyHtml;
-  
-  // 遍历所有子元素
-  const allElements = tempDiv.querySelectorAll('*');
-  allElements.forEach(el => {
-    // 移除 style 属性
-    el.removeAttribute('style');
-    // 你可以在这里移除更多不想要的属性，例如 class, id 等
-    // el.removeAttribute('class');
-  });
+// 已答题数（用于禁用"结束面试"按钮 + 提示）
+const answeredCount = computed(() => {
+  if (!sessionInfo.value?.questions) return 0;
+  return sessionInfo.value.questions.filter(q => !!q.answer_text && q.answer_text.trim()).length;
+});
+const totalCount = computed(() => sessionInfo.value?.question_count ?? sessionInfo.value?.questions?.length ?? 0);
+const canFinish = computed(() => answeredCount.value > 0 && !isFinishing.value);
 
-  return tempDiv.innerHTML;
-};
+// [核心修正 1/2] HTML 清洗函数 — Sprint 1 升级为 DOMPurify
+// 旧的"遍历移除 style"是不够的：<a href="javascript:...">, <img onerror=...>, <iframe> 全部存活。
+// 这里直接代理到统一工具。
+import { sanitizeHtml as _sanitizeHtml } from '@/utils/sanitize';
+const sanitizeHtml = (dirtyHtml: string): string => _sanitizeHtml(dirtyHtml);
 
-const sortedEmotions = computed(() => { if (!emotions.value) return []; return emotions.value.asSortedArray().map(emotion => ({ name: emotionMap[emotion.expression] || emotion.expression, score: Math.round(emotion.probability * 100) })); });
+const sortedEmotions = computed(() => {
+  if (!emotions.value) return [];
+  // 新版 useFaceApi 直接返回 Record<keyof emotionMap, number>
+  return Object.entries(emotions.value)
+    .map(([key, score]) => ({ name: emotionMap[key] || key, score: Math.round(score * 100) }))
+    .sort((a, b) => b.score - a.score);
+});
 
 const setupCamera = async () => {
-  if (videoRef.value) {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ 
-        video: { width: 1280, height: 720 }, 
-        audio: true 
-      });
-      mediaStream.value = stream;
-      videoRef.value.srcObject = stream;
-      videoRef.value.onloadedmetadata = () => {
-        startAnalysis();
-        console.log('[录像] sessionInfo.recording_enabled:', sessionInfo.value?.recording_enabled);
-        if (sessionInfo.value?.recording_enabled) {
-          console.log('[录像] 开始自动录制...');
-          startVideoRecording();
-        }
-      };
-    } catch (err) {
-      ElMessage.error("无法访问摄像头或麦克风，请检查权限。");
+  if (import.meta.env.DEV) console.log('[dev] setupCamera 开始执行');
+  if (import.meta.env.DEV) console.log('[dev] navigator.mediaDevices 可用?', !!navigator.mediaDevices);
+  if (import.meta.env.DEV) console.log('[dev] secureContext?', window.isSecureContext);
+  if (import.meta.env.DEV) console.log('[dev] 当前协议:', window.location.protocol);
+  if (import.meta.env.DEV) console.log('[dev] videoRef 已挂载?', !!videoRef.value);
+
+  if (!videoRef.value) {
+    console.error('[诊断] videoRef 是 null，无法初始化摄像头');
+    ElMessage.error('视频组件未挂载，请刷新页面重试');
+    return;
+  }
+
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    console.error('[诊断] 浏览器不支持 getUserMedia API');
+    ElMessage.error('当前浏览器不支持摄像头/麦克风，请使用 Chrome / Edge 最新版');
+    return;
+  }
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: 1280, height: 720 },
+      audio: true
+    });
+    if (import.meta.env.DEV) console.log('[dev] getUserMedia 成功！轨道数:', stream.getTracks().length);
+    mediaStream.value = stream;
+    videoRef.value.srcObject = stream;
+    videoRef.value.onloadedmetadata = () => {
+      startAnalysis();
+      if (import.meta.env.DEV) console.log('[dev][recording] sessionInfo.recording_enabled:', sessionInfo.value?.recording_enabled);
+      if (sessionInfo.value?.recording_enabled) {
+        if (import.meta.env.DEV) console.log('[dev][recording] 开始自动录制...');
+        startVideoRecording();
+      }
+    };
+  } catch (err: any) {
+    console.error('[诊断] getUserMedia 失败 - 完整错误:', err);
+    const name = err?.name || 'UnknownError';
+    const message = err?.message || String(err);
+    let hint = '';
+    switch (name) {
+      case 'NotAllowedError':
+      case 'PermissionDeniedError':
+        hint = '权限被拒绝。点击地址栏左侧的小锁图标 → 允许摄像头和麦克风 → 刷新页面。';
+        break;
+      case 'NotFoundError':
+      case 'DevicesNotFoundError':
+        hint = '未检测到摄像头或麦克风设备。请确认设备已连接且未被禁用。';
+        break;
+      case 'NotReadableError':
+      case 'TrackStartError':
+        hint = '设备被其他程序占用（如视频会议软件）。请关闭其他程序后刷新。';
+        break;
+      case 'OverconstrainedError':
+        hint = '设备不支持请求的分辨率。请尝试降低画质。';
+        break;
+      case 'SecurityError':
+        hint = '安全上下文错误。必须用 HTTPS 或 localhost 访问。';
+        break;
+      default:
+        hint = `浏览器返回 ${name}: ${message}`;
     }
+    ElMessage.error(`无法访问摄像头/麦克风：${hint}`, { duration: 8000 });
   }
 };
 
@@ -232,7 +294,7 @@ const startVideoRecording = () => {
   
   mediaRecorder.value.start(1000);
   isVideoRecording.value = true;
-  console.log('[录像] 录制已启动');
+  if (import.meta.env.DEV) console.log(`[dev][recording] 录制已启动`);
 };
 
 const stopVideoRecording = (): Promise<Blob | null> => {
@@ -314,12 +376,16 @@ const submitAnswer = async () => {
   // [核心修正 2/2] 在提交前清洗 HTML
   const cleanAnswer = sanitizeHtml(userAnswer.value);
 
+  // Sprint 3: 使用 AbortController，组件卸载时自动取消流式请求
+  streamAbortRef.value = new AbortController();
   try {
-    const result = await submitAnswerStreamApi(sessionInfo.value.id, {
+    const handle = submitAnswerStreamApi(sessionInfo.value.id, {
         question_id: currentQuestion.value.id,
         answer_text: cleanAnswer, // 使用清洗后的数据
         analysis_data: analysisFrames.value,
-      }, (chunk) => { streamedQuestionText.value += chunk; });
+      }, (chunk) => { streamedQuestionText.value += chunk; }, streamAbortRef.value.signal);
+    streamHandleRef.value = handle;
+    const result = await handle.promise;
     lastFeedback.value = result.feedback;
     if (result.isFinished) {
       confirmFinishInterview(true);
@@ -328,77 +394,176 @@ const submitAnswer = async () => {
       userAnswer.value = '';
       analysisFrames.value = [];
     }
-  } catch (error) { ElMessage.error("提交失败，请重试。");
-  } finally { isSubmitting.value = false; }
+  } catch (error) {
+    if ((error as any)?.name === 'AbortError') {
+      // 用户主动离开页面，正常情况
+      return;
+    }
+    ElMessage.error("提交失败，请重试。");
+  } finally {
+    isSubmitting.value = false;
+    streamHandleRef.value = null;
+    streamAbortRef.value = null;
+  }
 };
 const confirmFinishInterview = async (isAutoFinish: boolean | Event = false) => {
+  if (import.meta.env.DEV) console.log(`[dev][end] 按钮被点击, isAutoFinish=`, isAutoFinish, 'sessionInfo=', !!sessionInfo.value);
   cancel();
   stopSpeech();
-  
+
+  // 判断面试信息是否完整（未答完所有题目视为不完整）
+  const isIncomplete =
+    !!sessionInfo.value &&
+    (answeredCount.value === 0 || answeredCount.value < totalCount.value);
+
+  // 面试信息不完整：跳过报告生成，直接弹窗询问是否返回仪表盘
+  if (isIncomplete) {
+    if (import.meta.env.DEV) console.log('[dev][end] 面试信息不完整，走"返回仪表盘"分支');
+    try {
+      await ElMessageBox.confirm(
+        `您仅回答了 ${answeredCount.value}/${totalCount.value} 道题，面试信息不完整，将不会生成报告。是否返回仪表盘？`,
+        '面试信息不完整',
+        {
+          confirmButtonText: '返回仪表盘',
+          cancelButtonText: '继续面试',
+          type: 'warning',
+          closeOnClickModal: false,
+        }
+      );
+      if (import.meta.env.DEV) console.log(`[dev][end] 用户选择返回仪表盘`);
+      ElMessage.warning('面试信息不完整，未生成报告');
+      // 停止录像但不上传，避免无谓开销
+      if (isVideoRecording.value) {
+        await stopVideoRecording();
+      }
+      await router.push({ name: 'Dashboard' });
+    } catch {
+      if (import.meta.env.DEV) console.log(`[dev][end] 用户选择继续面试`);
+      ElMessage.info('面试已继续');
+    }
+    return;
+  }
+
   const action = async () => {
+    if (import.meta.env.DEV) console.log('[dev][end] 用户点击了"确定"');
     isFinishing.value = true;
-    if (!sessionInfo.value) return;
-    
-    console.log('[录像] 结束面试 - recording_enabled:', sessionInfo.value.recording_enabled, 'isVideoRecording:', isVideoRecording.value);
-    
+    if (!sessionInfo.value) {
+      // 【核心修复】之前这里直接 return，没任何反馈，用户以为按钮死了
+      ElMessage.error('面试信息尚未加载完成，请稍后再试或刷新页面');
+      isFinishing.value = false;
+      return;
+    }
+
+    if (import.meta.env.DEV) console.log('[dev][rec] 结束面试 - recording_enabled:', sessionInfo.value.recording_enabled, 'isVideoRecording:', isVideoRecording.value);
+
     let videoUploadId: string | null = null;
-    
+
     if (isVideoRecording.value) {
-      console.log('[录像] 正在停止录制...');
+      if (import.meta.env.DEV) console.log(`[dev][recording] 正在停止录制...`);
       const videoBlob = await stopVideoRecording();
-      console.log('[录像] 录制停止，blob大小:', videoBlob?.size);
+      if (import.meta.env.DEV) console.log(`[dev][recording] 录制停止，blob大小:`, videoBlob?.size);
       if (videoBlob && videoBlob.size > 0) {
         ElMessage.info("正在上传面试录像，请稍候...");
         videoUploadId = await uploadVideo(videoBlob);
         if (videoUploadId) {
           ElMessage.success("录像上传成功");
-          console.log('[录像] 上传成功，taskId:', videoUploadId);
+          if (import.meta.env.DEV) console.log(`[dev][recording] 上传成功，taskId:`, videoUploadId);
         }
       } else {
-        console.log('[录像] 录制数据为空或不存在');
+        if (import.meta.env.DEV) console.log(`[dev][recording] 录制数据为空或不存在`);
       }
     } else {
-      console.log('[录像] 当前没有在录制');
+      if (import.meta.env.DEV) console.log(`[dev][recording] 当前没有在录制`);
     }
-    
+
     try {
+      if (import.meta.env.DEV) console.log(`[dev][end] 调用 finishInterviewApi, sessionId=`, sessionInfo.value.id);
       const report = await finishInterviewApi(sessionInfo.value.id, {
         video_upload_id: videoUploadId || undefined
       });
-      ElMessage.success("面试结束，正在生成报告...");
+      if (import.meta.env.DEV) console.log(`[dev][end] 后端返回:`, report);
       if (report?.error) {
         throw new Error(report.error);
       }
-      router.push({ name: 'ReportDetail', params: { id: sessionInfo.value.id } });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "结束面试失败";
+      ElMessage.success("面试结束，正在生成报告...");
+      await router.push({ name: 'ReportDetail', params: { id: sessionInfo.value.id } });
+      if (import.meta.env.DEV) console.log(`[dev][end] 已跳转到 ReportDetail`);
+    } catch (error: any) {
+      console.error('[结束面试] 出错:', error);
+      const status = error?.response?.status;
+      const backendMsg = error?.response?.data?.detail || error?.response?.data?.error;
+      let message: string;
+      if (status === 400 && answeredCount.value === 0) {
+        message = '还没有任何有效回答，至少回答一道题后才能结束面试';
+      } else if (status === 400) {
+        message = `后端校验失败：${backendMsg || '请确认至少有一道有效回答'}`;
+      } else {
+        message = backendMsg || error?.message || "结束面试失败";
+      }
       ElMessage.error(message);
     } finally {
       isFinishing.value = false;
     }
   };
-  
-  if (isAutoFinish === true) return action();
-  
-  ElMessageBox.confirm('您确定要提前结束本次面试吗？', '确认结束', {
-    confirmButtonText: '确定',
-    cancelButtonText: '取消',
-    type: 'warning'
-  }).then(action).catch(() => {
+
+  // 自动结束（来自 submitAnswer 流式响应）直接执行
+  if (isAutoFinish === true) {
+    if (import.meta.env.DEV) console.log('[dev][end] 自动结束路径，跳过确认弹窗');
+    return action();
+  }
+
+  // 手动结束：显示确认弹窗
+  if (import.meta.env.DEV) console.log(`[dev][end] 显示确认弹窗`);
+  try {
+    await ElMessageBox.confirm('您确定要提前结束本次面试吗？', '确认结束', {
+      confirmButtonText: '确定',
+      cancelButtonText: '取消',
+      type: 'warning',
+      closeOnClickModal: false,
+    });
+    if (import.meta.env.DEV) console.log('[dev][end] 用户点了"确定"');
+    await action();
+  } catch {
+    // 用户点了取消
+    if (import.meta.env.DEV) console.log('[dev][end] 用户点了"取消"');
     ElMessage.info('面试已继续');
-  });
+  }
 };
-onMounted(async () => { await loadModels(); await fetchSessionData(); await setupCamera(); });
+onMounted(async () => {
+  if (import.meta.env.DEV) console.log('[dev] InterviewRoom onMounted 开始');
+  if (import.meta.env.DEV) console.log('[dev] 环境摘要:', {
+    userAgent: navigator.userAgent,
+    isSecureContext: window.isSecureContext,
+    hasMediaDevices: !!navigator.mediaDevices,
+    hasSpeechRecognition: !!(window.SpeechRecognition || (window as any).webkitSpeechRecognition),
+    hasSpeechSynthesis: 'speechSynthesis' in window,
+    faceApiLoaded: modelsLoaded.value,
+  });
+  if (import.meta.env.DEV) console.log('[dev] Step 1/3: 加载 face-api 模型...');
+  await loadModels();
+  if (import.meta.env.DEV) console.log('[dev] Step 2/3: 拉取 session 数据...');
+  await fetchSessionData();
+  if (import.meta.env.DEV) console.log('[dev] Step 3/3: 初始化摄像头...');
+  await setupCamera();
+  if (import.meta.env.DEV) console.log('[dev] onMounted 全部完成');
+});
 onUnmounted(() => {
+  // Sprint 3: 取消进行中的流式追问，避免组件卸载后回调继续 setState
+  if (streamAbortRef.value) streamAbortRef.value.abort();
+  if (streamHandleRef.value) streamHandleRef.value.cancel();
+
   if (analysisInterval.value) clearInterval(analysisInterval.value);
   if (mediaRecorder.value && isVideoRecording.value) {
     mediaRecorder.value.stop();
   }
+  // Sprint 3: 释放 MediaStream（之前漏了 mic 轨道）
   if (mediaStream.value) {
     mediaStream.value.getTracks().forEach(track => track.stop());
+    mediaStream.value = null;
   }
   if (videoRef.value && videoRef.value.srcObject) {
     (videoRef.value.srcObject as MediaStream).getTracks().forEach(track => track.stop());
+    videoRef.value.srcObject = null;
   }
   cancel();
   stopSpeech();

@@ -10,6 +10,7 @@ import { markedHighlight } from "marked-highlight";
 import hljs from 'highlight.js';
 import mermaid from 'mermaid';
 import katex from 'katex';
+import DOMPurify from 'dompurify';
 
 import 'highlight.js/styles/atom-one-dark.css';
 import 'katex/dist/katex.min.css';
@@ -42,8 +43,13 @@ mermaid.initialize({
 const renderAll = async () => {
   if (!markdownRoot.value || !props.content) return;
 
-  // 渲染 Markdown
-  markdownRoot.value.innerHTML = markedInstance.parse(props.content) as string;
+  // Sprint 1: marked 输出可能含恶意 HTML，先 sanitize 再插入
+  const rawHtml = markedInstance.parse(props.content) as string;
+  markdownRoot.value.innerHTML = DOMPurify.sanitize(rawHtml, {
+    ADD_ATTR: ['target', 'rel'],
+    // mermaid / katex 会生成 SVG / span，按需保留标签
+    ADD_TAGS: ['svg', 'g', 'path', 'rect', 'circle', 'line', 'text', 'foreignObject', 'marker', 'defs', 'style'],
+  });
 
   await nextTick();
 

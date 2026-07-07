@@ -3,7 +3,7 @@
   <div class="custom-module">
     <component :is="titleComponent" :text="title" />
     <!-- 【核心修改】 -->
-    <div class="section-content" v-html="content"></div>
+    <div class="section-content" v-sanitize-html="content"></div>
   </div>
 </template>
 

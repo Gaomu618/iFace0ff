@@ -10,7 +10,7 @@
       </div>
       <p class="tech-stack" v-if="proj.techStack"><b>技术栈:</b> {{ proj.techStack }}</p>
       <!-- 【核心修改】 -->
-      <div class="description" v-html="proj.description"></div>
+      <div class="description" v-sanitize-html="proj.description"></div>
     </div>
   </div>
 </template>

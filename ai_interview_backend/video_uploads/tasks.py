@@ -12,54 +12,72 @@ logger = logging.getLogger(__name__)
 def merge_chunks_task(self, task_id: str):
     """合并分片任务"""
     from django.core.files.storage import default_storage
-    
+
     try:
         upload_task = FileUploadTask.objects.get(id=task_id)
     except FileUploadTask.DoesNotExist:
         logger.error(f"上传任务不存在: {task_id}")
         return {"success": False, "error": "上传任务不存在"}
-    
+
     upload_task.status = FileUploadTask.Status.MERGING
     upload_task.save()
-    
+
     chunks = FileChunk.objects.filter(upload_task=upload_task).order_by('chunk_index')
-    
+
     if chunks.count() != upload_task.total_chunks:
         upload_task.status = FileUploadTask.Status.FAILED
         upload_task.save()
         return {"success": False, "error": "分片数量不完整"}
-    
+
     output_dir = os.path.join('media', 'videos', 'merged', str(upload_task.id))
     output_path = os.path.join(output_dir, upload_task.file_name)
-    
+
     os.makedirs(output_dir, exist_ok=True)
-    
+
     try:
         with open(output_path, 'wb') as output_file:
             for chunk in chunks:
                 if os.path.exists(chunk.temp_path):
                     with open(chunk.temp_path, 'rb') as chunk_file:
                         output_file.write(chunk_file.read())
-        
+
         upload_task.merged_file_path = output_path
         upload_task.status = FileUploadTask.Status.MERGED
         upload_task.save()
-        
+
         for chunk in chunks:
             if os.path.exists(chunk.temp_path):
                 os.remove(chunk.temp_path)
-        
+
         logger.info(f"分片合并成功: {output_path}")
+
+        # 合并成功后，链式触发用户已开启的转码任务。
+        # 这里把"合并 -> 转码"的串联放在任务内部，
+        # 避免视图层使用 Celery 不易处理的闭包作为 link 回调。
+        pending_transcode_tasks = VideoTranscodeTask.objects.filter(
+            upload_task=upload_task,
+            status=VideoTranscodeTask.Status.PENDING,
+            original_file='',
+        )
+        for transcode_task in pending_transcode_tasks:
+            transcode_task.original_file = output_path
+            transcode_task.save(update_fields=['original_file'])
+            transcode_video_task.delay(str(transcode_task.id))
+            logger.info(
+                "已触发转码任务: transcode_task_id=%s merged=%s",
+                transcode_task.id, output_path,
+            )
+
         return {"success": True, "merged_file": output_path}
-        
+
     except Exception as e:
         logger.error(f"合并分片失败: {e}")
         upload_task.status = FileUploadTask.Status.FAILED
         upload_task.save()
-        
+
         if self.request.retries < self.max_retries:
             raise self.retry(exc=e, countdown=60)
-        
+
         return {"success": False, "error": str(e)}
 
 

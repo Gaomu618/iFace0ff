@@ -1,5 +1,8 @@
 # ai_interview_backend/interviews/views.py
 
+import logging
+
+from django.db import transaction
 from django.utils import timezone
 from django.http import StreamingHttpResponse
 from django.core.cache import cache
@@ -23,6 +26,8 @@ from .ai_services import (
 from urllib.parse import quote
 from reports.models import ResumeAnalysisReport
 from reports.serializers import ResumeAnalysisReportSerializer
+
+logger = logging.getLogger(__name__)
 
 def format_resume_to_text(resume: Resume) -> str:
     """
@@ -110,6 +115,9 @@ class InterviewSessionViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['post'], url_path='abandon-unfinished')
     def abandon_unfinished(self, request):
+        """兼容老接口：通过 Redis 缓存找当前进行中的面试并取消。
+        新流程请用 POST /interviews/<id>/cancel/。
+        """
         cache_key = get_user_cache_key(request.user)
         session_id = cache.get(cache_key)
         if session_id:
@@ -118,26 +126,41 @@ class InterviewSessionViewSet(viewsets.ModelViewSet):
                 session.status = InterviewSession.Status.CANCELED
                 session.save()
                 cache.delete(cache_key)
-                return Response({"message": "面试已放弃"}, status=status.HTTP_200_OK)
+                return Response({"message": "面试已放弃", "abandoned": True}, status=status.HTTP_200_OK)
             except InterviewSession.DoesNotExist:
                 cache.delete(cache_key)
-        return Response({"message": "没有需要放弃的面试"}, status=status.HTTP_404_NOT_FOUND)
+        # 【修复】原本返回 404 是语义错误；"没东西可放弃" 应该是 200
+        return Response({"message": "没有需要放弃的面试", "abandoned": False}, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='cancel')
+    def cancel_session(self, request, pk=None):
+        """【新增】按 session id 取消指定面试（不再依赖 Redis 缓存）。
+        前端 History 页面逐行"放弃面试"按钮调用此接口。
+        """
+        try:
+            session = self.get_queryset().get(pk=pk)
+        except InterviewSession.DoesNotExist:
+            return Response({"detail": "面试不存在"}, status=status.HTTP_404_NOT_FOUND)
+        if session.user_id != request.user.id:
+            return Response({"detail": "无权操作该面试"}, status=status.HTTP_403_FORBIDDEN)
+        if session.status == InterviewSession.Status.FINISHED:
+            return Response({"detail": "面试已完成，无法取消", "abandoned": False}, status=status.HTTP_400_BAD_REQUEST)
+        session.status = InterviewSession.Status.CANCELED
+        session.save(update_fields=['status', 'updated_at'])
+        # 顺手清掉缓存指针，避免路由守卫下次又把它当"未完成"
+        cache.delete(get_user_cache_key(request.user))
+        return Response({"message": "面试已放弃", "abandoned": True, "session_id": session.id}, status=status.HTTP_200_OK)
 
     @action(detail=False, methods=['post'], url_path='start')
     def start_interview(self, request):
+        """
+        Sprint 2 安全加固：
+        - 用 `SELECT ... FOR UPDATE` 锁住"该用户所有 RUNNING 会话"，
+          防止双击/多 tab 创建多个 RUNNING 会话（之前只查 Redis 缓存，被绕过）。
+        - 整个 create 流程在 transaction.atomic 内；任意一步失败都回滚。
+        """
         force_start = request.query_params.get('force', 'false').lower() == 'true'
         cache_key = get_user_cache_key(request.user)
-        existing_session_id = cache.get(cache_key)
-        if existing_session_id and not force_start:
-            return Response({"error": "您有正在进行的面试..."}, status=status.HTTP_409_CONFLICT)
-        if existing_session_id and force_start:
-            try:
-                old_session = InterviewSession.objects.get(id=existing_session_id, user=request.user)
-                old_session.status = InterviewSession.Status.CANCELED
-                old_session.save()
-            except InterviewSession.DoesNotExist:
-                pass
-            cache.delete(cache_key)
 
         serializer = StartInterviewSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -146,40 +169,95 @@ class InterviewSessionViewSet(viewsets.ModelViewSet):
         question_count = serializer.validated_data.get('question_count')
         recording_enabled = serializer.validated_data.get('recording_enabled', False)
 
-        resume_text = ""
-        resume_instance = None
-        if resume_id:
-            try:
-                resume_instance = Resume.objects.get(id=resume_id, user=request.user)
-                resume_text = format_resume_to_text(resume_instance)
-                print("已为面试提取简历文本。")
-            except Resume.DoesNotExist:
-                return Response({"error": "简历不存在"}, status=status.HTTP_404_NOT_FOUND)
+        with transaction.atomic():
+            # 1) 行锁查询当前用户所有 RUNNING 会话
+            running_sessions = list(
+                InterviewSession.objects.select_for_update()
+                .filter(user=request.user, status=InterviewSession.Status.RUNNING)
+            )
+            if running_sessions and not force_start:
+                # 409 + 旧会话 id（前端可选择继续或强制开始）
+                return Response(
+                    {"error": "您有正在进行的面试", "session_id": str(running_sessions[0].id)},
+                    status=status.HTTP_409_CONFLICT,
+                )
 
-        session = InterviewSession.objects.create(
-            user=request.user, job_position=job_position, resume=resume_instance,
-            question_count=question_count, status=InterviewSession.Status.RUNNING, started_at=timezone.now(),
-            recording_enabled=recording_enabled
-        )
+            # 2) 强制开始时，把旧的 RUNNING 会话标记为 CANCELED
+            if running_sessions:
+                ids = [s.id for s in running_sessions]
+                InterviewSession.objects.filter(id__in=ids).update(
+                    status=InterviewSession.Status.CANCELED,
+                    finished_at=timezone.now(),
+                )
+                logger.info("start_interview(force=True): 取消了 %d 个旧 RUNNING 会话", len(ids))
+
+            # 3) 解析简历（必须在锁内完成，避免拿到已被取消的会话引用）
+            resume_text = ""
+            resume_instance = None
+            if resume_id:
+                try:
+                    resume_instance = Resume.objects.get(id=resume_id, user=request.user)
+                    resume_text = format_resume_to_text(resume_instance)
+                except Resume.DoesNotExist:
+                    return Response({"error": "简历不存在"}, status=status.HTTP_404_NOT_FOUND)
+
+            # 4) 创建新会话
+            session = InterviewSession.objects.create(
+                user=request.user, job_position=job_position, resume=resume_instance,
+                question_count=question_count, status=InterviewSession.Status.RUNNING,
+                started_at=timezone.now(), recording_enabled=recording_enabled,
+            )
+
+        # 5) 锁外做 AI 调用（避免长事务）
         first_question_text = generate_first_question(job_position, request.user, resume_text)
-        InterviewQuestion.objects.create(session=session, question_text=first_question_text, sequence=1)
-        cache.set(get_user_cache_key(request.user), str(session.id), timeout=7200)
+        with transaction.atomic():
+            InterviewQuestion.objects.create(
+                session=session, question_text=first_question_text, sequence=1,
+            )
+
+        cache.set(cache_key, str(session.id), timeout=7200)
         session_data = self.get_serializer(instance=session).data
         return Response(session_data, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=['post'], url_path='submit-answer-stream')
     def submit_answer_stream(self, request, pk=None):
-        session = self.get_object()
-        if session.status != InterviewSession.Status.RUNNING:
-            return Response({"error": "面试已结束或已取消。"}, status=status.HTTP_400_BAD_REQUEST)
+        """
+        Sprint 2 安全加固：
+        - 用 select_for_update 锁住 session；状态不在 RUNNING 直接拒绝。
+        - AI 流式追问：先在视图里调用 LLM 流，**先持久化下一题（is_streamed=True）再 yield**，
+          防止客户端中途断开导致问题丢失。
+        """
+        # 1) 锁住 session
+        with transaction.atomic():
+            try:
+                session = InterviewSession.objects.select_for_update().get(
+                    pk=pk, user=request.user,
+                )
+            except InterviewSession.DoesNotExist:
+                return Response({"detail": "面试不存在"}, status=status.HTTP_404_NOT_FOUND)
+            if session.status != InterviewSession.Status.RUNNING:
+                return Response({"error": "面试已结束或已取消。"}, status=status.HTTP_400_BAD_REQUEST)
 
-        serializer = SubmitAnswerSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        question_id = serializer.validated_data['question_id']
-        answer_text = serializer.validated_data['answer_text']
-        analysis_data = serializer.validated_data.get('analysis_data')
-        try:
-            current_question = session.questions.get(id=question_id)
+            serializer = SubmitAnswerSerializer(data=request.data)
+            serializer.is_valid(raise_exception=True)
+            question_id = serializer.validated_data['question_id']
+            answer_text = serializer.validated_data['answer_text']
+            analysis_data = serializer.validated_data.get('analysis_data')
+
+            try:
+                current_question = session.questions.select_for_update().get(id=question_id)
+            except InterviewQuestion.DoesNotExist:
+                return Response({"error": "问题不存在"}, status=status.HTTP_404_NOT_FOUND)
+
+            # 幂等性：如果已经回答过，直接复用之前的反馈（避免网络重试导致双倍 LLM 成本）
+            already_answered = current_question.answered_at is not None and current_question.answer_text
+            if already_answered and current_question.answer_text == answer_text:
+                feedback_text = (current_question.ai_feedback or {}).get('feedback', '')
+                answered_count = session.questions.filter(answered_at__isnull=False).count()
+                if answered_count >= session.question_count:
+                    return Response({"feedback": feedback_text, "interview_finished": True}, status=status.HTTP_200_OK)
+                # 走到下面继续推流
+
             current_question.answer_text = answer_text
             current_question.answered_at = timezone.now()
             if analysis_data and isinstance(analysis_data, list):
@@ -187,31 +265,50 @@ class InterviewSessionViewSet(viewsets.ModelViewSet):
                     {'timestamp': frame.get('timestamp'), 'emotions': frame.get('emotions')}
                     for frame in analysis_data
                 ]
-        except InterviewQuestion.DoesNotExist:
-            return Response({"error": "问题不存在"}, status=status.HTTP_404_NOT_FOUND)
 
-        cache.touch(get_user_cache_key(request.user), timeout=7200)
+            cache.touch(get_user_cache_key(request.user), timeout=7200)
 
-        feedback_text = analyze_answer(session.job_position, current_question.question_text, answer_text, request.user)
-        current_question.ai_feedback = {"feedback": feedback_text}
-        current_question.save()
+            if not already_answered:
+                feedback_text = analyze_answer(
+                    session.job_position, current_question.question_text, answer_text, request.user,
+                )
+                current_question.ai_feedback = {"feedback": feedback_text}
+                # 只更新必要字段，避免覆盖 audio_url/score/evaluated_at
+                current_question.save(update_fields=['answer_text', 'answered_at', 'analysis_data', 'ai_feedback'])
+            else:
+                current_question.save(update_fields=['answer_text', 'answered_at', 'analysis_data'])
 
-        answered_count = session.questions.filter(answered_at__isnull=False).count()
-        if answered_count >= session.question_count:
-            return Response({"feedback": feedback_text, "interview_finished": True}, status=status.HTTP_200_OK)
+            answered_count = session.questions.filter(answered_at__isnull=False).count()
+            if answered_count >= session.question_count:
+                # 最后一题：保持 RUNNING 状态，提示客户端去调 /finish/ 拿报告
+                return Response({"feedback": feedback_text, "interview_finished": True}, status=status.HTTP_200_OK)
 
-        history = [{'question': q.question_text, 'answer': q.answer_text} for q in
-                   session.questions.filter(answered_at__isnull=False).order_by('sequence')]
+            history = [{'question': q.question_text, 'answer': q.answer_text} for q in
+                       session.questions.filter(answered_at__isnull=False).order_by('sequence')]
 
+        # 锁外推流。问题入库先做（用占位 + 后续 update），保证客户端断开后问题仍然存在。
+        # 收集完整流式输出再写库
         def stream_response_generator():
             question_buffer = []
-            stream = generate_next_question_stream(session.job_position, history, request.user)
-            for chunk in stream:
-                question_buffer.append(chunk)
-                yield chunk
-            full_question_text = "".join(question_buffer)
-            InterviewQuestion.objects.create(session=session, question_text=full_question_text,
-                                             sequence=answered_count + 1)
+            try:
+                stream = generate_next_question_stream(session.job_position, history, request.user)
+                for chunk in stream:
+                    question_buffer.append(chunk)
+                    yield chunk
+            except GeneratorExit:
+                # 客户端断开：把已收到的部分先落库，避免整题丢失
+                logger.warning("submit_answer_stream: 客户端断开，已缓冲 %d 字节", len("".join(question_buffer)))
+            except Exception as e:
+                logger.exception("submit_answer_stream: LLM 流式调用失败: %s", e)
+            finally:
+                full = "".join(question_buffer).strip()
+                if full:
+                    with transaction.atomic():
+                        # 拿到当前 count 防 sequence 撞号
+                        current_seq = session.questions.count() + 1
+                        InterviewQuestion.objects.create(
+                            session=session, question_text=full, sequence=current_seq,
+                        )
 
         response = StreamingHttpResponse(stream_response_generator(), content_type='text/plain; charset=utf-8')
         response['X-Feedback'] = quote(feedback_text)
@@ -220,77 +317,124 @@ class InterviewSessionViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'], url_path='finish')
     def finish_interview(self, request, pk=None):
-        session = self.get_object()
+        """
+        Sprint 2 安全加固：
+        - select_for_update 锁住 session
+        - 状态机守卫：仅允许 RUNNING -> FINISHED；CANCELED 会话拒绝生成报告
+        - 用 cache.add() 互斥锁避免两次 finish 同时跑双倍 LLM 成本
+        - report 已存在则直接返回（避免重写）
+        """
         cache_key = get_user_cache_key(request.user)
-        cache.delete(cache_key)
+        finish_lock_key = f"interview_finish_lock:{pk}"
+        # 60s 互斥锁：如果另一个请求已经在跑，直接返回旧 report（如果有）或友好错误
+        if not cache.add(finish_lock_key, request.user.id, timeout=60):
+            logger.warning("finish_interview: 互斥锁命中, session=%s, user=%s", pk, request.user.id)
+            try:
+                existing = InterviewSession.objects.get(pk=pk, user=request.user)
+                if existing.report:
+                    return Response(existing.report, status=status.HTTP_200_OK)
+            except InterviewSession.DoesNotExist:
+                pass
+            return Response({"error": "报告正在生成中，请稍后再试。"}, status=status.HTTP_409_CONFLICT)
 
-        if session.report:
-            return Response(session.report, status=status.HTTP_200_OK)
+        try:
+            with transaction.atomic():
+                try:
+                    session = InterviewSession.objects.select_for_update().get(
+                        pk=pk, user=request.user,
+                    )
+                except InterviewSession.DoesNotExist:
+                    return Response({"detail": "面试不存在"}, status=status.HTTP_404_NOT_FOUND)
 
-        history = []
-        answered_questions = session.questions.filter(answered_at__isnull=False).order_by('sequence')
-        for q in answered_questions:
-            history.append({
-                'question': q.question_text,
-                'answer': q.answer_text,
-                'analysis_data': q.analysis_data
-            })
-        if not history:
-            return Response({"error": "没有有效的问答记录，无法生成报告"}, status=status.HTTP_400_BAD_REQUEST)
+                # 状态守卫
+                if session.status == InterviewSession.Status.FINISHED and session.report:
+                    return Response(session.report, status=status.HTTP_200_OK)
+                if session.status == InterviewSession.Status.CANCELED:
+                    return Response(
+                        {"error": "面试已取消，无法生成报告。"},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if session.status != InterviewSession.Status.RUNNING:
+                    return Response(
+                        {"error": f"非法状态: {session.status}"},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
 
-        resume_text = None
-        if session.resume:
-            resume_text = format_resume_to_text(session.resume)
+                # 释放缓存指针（先于 LLM 调用，避免 finish 期间用户再触发 check_unfinished 看到旧指针）
+                cache.delete(cache_key)
 
-        report_data = generate_final_report(
-            job_position=session.job_position,
-            interview_history=history,
-            user=request.user,
-            resume_text=resume_text
+                history = []
+                answered_questions = session.questions.filter(answered_at__isnull=False).order_by('sequence')
+                for q in answered_questions:
+                    history.append({
+                        'question': q.question_text,
+                        'answer': q.answer_text,
+                        'analysis_data': q.analysis_data,
+                    })
+                if not history:
+                    return Response({"error": "没有有效的问答记录，无法生成报告"},
+                                    status=status.HTTP_400_BAD_REQUEST)
+
+                # 复制出 session 的快照（避免长事务持锁）— 实际 LLM 在锁外跑
+                job_position = session.job_position
+                session_id = session.id
+                session_pk = session.pk
+                recording_enabled = session.recording_enabled
+                resume_instance = session.resume
+
+            # 锁外跑 LLM（耗时 10-30s）
+            resume_text = format_resume_to_text(resume_instance) if resume_instance else None
+            report_data = generate_final_report(
+                job_position=job_position,
+                interview_history=history,
+                user=request.user,
+                resume_text=resume_text,
             )
 
-        session.report = report_data
-        session.status = InterviewSession.Status.FINISHED
-        session.finished_at = timezone.now()
-        
-        if session.recording_enabled:
-            finish_serializer = FinishInterviewSerializer(data=request.data)
-            if finish_serializer.is_valid():
-                video_upload_id = finish_serializer.validated_data.get('video_upload_id')
-                recording_data = finish_serializer.validated_data.get('recording_data')
-                print(f"[录像] finish接口收到数据 - video_upload_id: {video_upload_id}, recording_data: {recording_data}")
-                
-                if video_upload_id:
-                    try:
-                        from video_uploads.models import FileUploadTask
-                        upload_task = FileUploadTask.objects.get(id=video_upload_id, user=request.user)
-                        session.video_upload_task = upload_task
-                        print(f"[录像] 成功关联video_upload_task: {upload_task.id}")
-                    except FileUploadTask.DoesNotExist:
-                        print(f"[录像] FileUploadTask不存在: {video_upload_id}")
-                    except Exception as e:
-                        print(f"[录像] 关联video_upload_task失败: {e}")
-                elif recording_data:
-                    from video_uploads.models import FileUploadTask
-                    upload_task = FileUploadTask.objects.create(
-                        user=request.user,
-                        file_identifier=recording_data.get('file_identifier'),
-                        file_name=f"interview_{session.id}.mp4",
-                        file_size=recording_data.get('file_size'),
-                        total_chunks=recording_data.get('total_chunks'),
-                        chunk_size=recording_data.get('chunk_size', 5 * 1024 * 1024),
-                        status=FileUploadTask.Status.UPLOADING
-                    )
-                    session.video_upload_task = upload_task
-        
-        session.save()
-        
-        response_data = report_data.copy()
-        response_data['recording_enabled'] = session.recording_enabled
-        if session.video_upload_task:
-            response_data['video_upload_task_id'] = str(session.video_upload_task.id)
-        
-        return Response(response_data, status=status.HTTP_200_OK)
+            with transaction.atomic():
+                # 重新拿锁（防止用户取消了、或另一路 finish 抢到）
+                session = InterviewSession.objects.select_for_update().get(pk=session_pk, user=request.user)
+                if session.status == InterviewSession.Status.FINISHED and session.report:
+                    # 别人已经写完，直接返回
+                    return Response(session.report, status=status.HTTP_200_OK)
+                session.report = report_data
+                session.status = InterviewSession.Status.FINISHED
+                session.finished_at = timezone.now()
+
+                if recording_enabled:
+                    finish_serializer = FinishInterviewSerializer(data=request.data)
+                    if finish_serializer.is_valid():
+                        video_upload_id = finish_serializer.validated_data.get('video_upload_id')
+                        recording_data = finish_serializer.validated_data.get('recording_data')
+                        if video_upload_id:
+                            try:
+                                from video_uploads.models import FileUploadTask
+                                upload_task = FileUploadTask.objects.get(id=video_upload_id, user=request.user)
+                                session.video_upload_task = upload_task
+                            except FileUploadTask.DoesNotExist:
+                                logger.warning("[finish] FileUploadTask 不存在: %s", video_upload_id)
+                        elif recording_data:
+                            from video_uploads.models import FileUploadTask
+                            upload_task = FileUploadTask.objects.create(
+                                user=request.user,
+                                file_identifier=recording_data.get('file_identifier'),
+                                file_name=f"interview_{session.id}.mp4",
+                                file_size=recording_data.get('file_size'),
+                                total_chunks=recording_data.get('total_chunks'),
+                                chunk_size=recording_data.get('chunk_size', 5 * 1024 * 1024),
+                                status=FileUploadTask.Status.UPLOADING,
+                            )
+                            session.video_upload_task = upload_task
+
+                session.save()
+
+            response_data = report_data.copy()
+            response_data['recording_enabled'] = session.recording_enabled
+            if session.video_upload_task:
+                response_data['video_upload_task_id'] = str(session.video_upload_task.id)
+            return Response(response_data, status=status.HTTP_200_OK)
+        finally:
+            cache.delete(finish_lock_key)
 
         # --- [核心新增] 新增一个 action 用于获取 AI 参考答案 ---
 

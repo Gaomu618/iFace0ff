@@ -30,12 +30,15 @@ import { useRouter } from 'vue-router';
 import { useNotificationStore } from '@/store/modules/notification';
 import type { NotificationItem } from '@/api/modules/notifications';
 import { formatDateTime } from '@/utils/format';
+import { sanitizeHtml } from '@/utils/sanitize';
 
 const store = useNotificationStore();
 const router = useRouter();
 
 const generateNotificationText = (item: NotificationItem): string => {
-  const actor = `<strong>${item.actor.username}</strong>`;
+  // Sprint 1: 用户名可能来自其他用户输入，必须 sanitize 后才能 v-html
+  const safeUsername = sanitizeHtml(item.actor.username);
+  const actor = `<strong>${safeUsername}</strong>`;
   switch (item.verb) {
     case 'liked_post':
       return `${actor} 点赞了你的文章《${item.target?.title || ''}》`;

@@ -22,3 +22,8 @@ ai_interview-frontend/.npm
 
 # Backend media files
 ai_interview_backend/media/
+# face-api.js vendored library (don't track, it's cloned)
+face-api.js-master/
+
+# ChromaDB local cache
+ai_interview_backend/.chroma_data/
